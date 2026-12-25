@@ -122,6 +122,7 @@ python3 firmware/tools/release.py release -j4
 
 - 备份从 0x404000 开始，**不含** 0x400000–0x403FFF。protected boot / CPFT / 工厂校准没有已知的再获取手段，全片擦除一次它们就永久丢失——这是"永不全片擦除"存在的全部理由。
 - 核对备份起始地址与长度，确认完整读出 1,032,192 字节。`restore_21v.bat` 使用 `zkc21v-app-0x404000.bin`，`restore_42v.bat` 使用 `zkc42v-app-0x404000.bin`。
+- 仓库按板型归档的出厂备份位于 `firmware/original/<板型>/firmware.bin`（当前有 `ZKC42V`；为从 `0x400000` 起始的 1 MiB 全片读取）。归档备份含来源板唯一的 BLE 地址/配置，换板仍须先备份本板；恢复脚本使用其中 `0x4000–0xFFFFF` 的 `0xFC000` 字节切片，详见 [firmware/original/README.md](../firmware/original/README.md)。
 
 ## 6. 烧录
 
@@ -155,7 +156,7 @@ erase 类命令先想清楚作用范围再敲——备份不含 0x400000–0x403
 | 场景 | 操作 |
 |---|---|
 | 回出厂固件（2.1） | `restore_21v.bat`：将本板完整原厂备份 `zkc21v-app-0x404000.bin` 写回 `0x404000` |
-| 回出厂固件（4.2） | `restore_42v.bat`：`backup\zkc42v-app-0x404000.bin` 写回 0x404000。前置条件：做过 `backup_42v.bat` |
+| 回出厂固件（4.2） | `restore_42v.bat`：`backup\zkc42v-app-0x404000.bin` 写回 0x404000。前置条件：做过 `backup_42v.bat`，或从 `firmware/original/ZKC42V/firmware.bin` 截取 `0x404000` 起始的 `0xFC000` 切片 |
 | 恢复全部已备份范围 | `loadbin backup-0x404000.bin, 0x404000`——起点是 0x404000，不是 0x400000 |
 
 ## 8. 板子卡死了
