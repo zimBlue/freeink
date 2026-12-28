@@ -57,7 +57,7 @@
 #endif
 
 #ifndef BLE_ACTIVE_WINDOW_MS
-#define BLE_ACTIVE_WINDOW_MS (30u * 1000u)
+#define BLE_ACTIVE_WINDOW_MS (60u * 1000u)
 #endif
 
 #ifndef BLE_CONN_IDLE_MS

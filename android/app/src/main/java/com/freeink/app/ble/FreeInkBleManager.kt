@@ -228,7 +228,6 @@ class FreeInkBleManager(context: Context) {
                 if (!result.isConnectable) return
                 val device = result.device
                 val address = device.address
-                if (targetAddress != null && address != targetAddress) return
 
                 val previous = devices[address]?.candidate
                 val advertisedName = result.scanRecord?.deviceName ?: device.name.orEmpty()
@@ -250,7 +249,12 @@ class FreeInkBleManager(context: Context) {
                     device,
                     BleDeviceCandidate(address, name, result.rssi),
                 )
-                if (targetAddress != null) scanFinished.complete(Unit)
+                // Keep collecting all FreeInk boards even when NFC gave us a
+                // target address: a stale/wrong tag address must not hide the
+                // only board that is actually advertising.
+                if (targetAddress != null && address.equals(targetAddress, ignoreCase = true)) {
+                    scanFinished.complete(Unit)
+                }
             }
 
             override fun onScanFailed(errorCode: Int) {

@@ -187,7 +187,7 @@ static void adv_start(void)
     s_adv_param.filter_policy = OB_ADV_FILTER_NONE;
     s_adv_param.prim_ch_map = OB_ADV_CH_ALL;
     /* 50 ms advertising interval (0x50 * 0.625 ms) for fast Android discovery
-       right after NFC tap wake; deep sleep shuts radio off after 2 min. */
+       right after NFC tap wake; the active window then stops the radio. */
     s_adv_param.prim_intv_min = 0x50;
     s_adv_param.prim_intv_max = 0x50;
     s_adv_param.adv_properties = OB_ADV_PROP_LEGACY_IND;
@@ -211,6 +211,10 @@ static void adv_timeout_cb(evt_timer_t *timer, void *param)
     (void)timer;
     (void)param;
     if (s_conn_idx == INVALID_CONN) {
+        /* If the phone is still resting on the NFC tag, keep advertising.
+           The release edge wakes the CPU and arms a fresh full window. */
+        if (board_nfc_field_active())
+            return;
         adv_stop();
         led_set_pattern(LED_OFF);
     }

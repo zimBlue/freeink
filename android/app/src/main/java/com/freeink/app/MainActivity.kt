@@ -268,6 +268,7 @@ class FreeInkViewModel(application: Application) : AndroidViewModel(application)
 
     companion object {
         private const val IDLE_DISCONNECT_MS = 120_000L
+        private const val BACKGROUND_DISCONNECT_MS = 60_000L
         private const val NFC_RELEASE_DELAY_MS = 700L
     }
 
@@ -344,7 +345,7 @@ class FreeInkViewModel(application: Application) : AndroidViewModel(application)
             return
         backgroundDisconnectJob?.cancel()
         backgroundDisconnectJob = viewModelScope.launch {
-            delay(3000)
+            delay(BACKGROUND_DISCONNECT_MS)
             while (hostResumed == false && externalFlowActive == false &&
                 ble.state.value.phase == BlePhase.CONNECTED &&
                 (_state.value.clearing || _state.value.uploadRefreshing ||
@@ -588,14 +589,18 @@ class FreeInkViewModel(application: Application) : AndroidViewModel(application)
         }
         startConnectionFlow(status, nfcKey = nfcTag?.let { targetAddress.orEmpty() }) {
             val connected = ble.state.value
-            if (targetAddress != null &&
-                connected.phase == BlePhase.CONNECTED && connected.address == targetAddress
+            if (connected.phase == BlePhase.CONNECTED &&
+                (targetAddress == null || connected.address.equals(targetAddress, ignoreCase = true))
             ) {
-                showStatus("已连接 ${connected.name ?: targetAddress}，请移开手机。")
+                showStatus("已连接 ${connected.name ?: connected.address.orEmpty()}，请移开手机。")
                 return@startConnectionFlow
             }
             if (fromNfc) delay(NFC_RELEASE_DELAY_MS)
             val devices = ble.discover(targetAddress, timeoutMs = if (fromNfc) 10_000 else 8_000)
+            val exact = targetAddress?.let { target ->
+                devices.firstOrNull { it.address.equals(target, ignoreCase = true) }
+            }
+            val tagAddressMismatch = fromNfc && targetAddress != null && exact == null
             when {
                 devices.isEmpty() -> showStatus(
                     if (targetAddress != null) {
@@ -604,9 +609,26 @@ class FreeInkViewModel(application: Application) : AndroidViewModel(application)
                         "附近没有正在广播的 FreeInk 墨水屏。请用 NFC 轻贴产品后移开。"
                     },
                 )
-                autoConnect && devices.size == 1 -> connectToDevice(devices.single())
+                autoConnect && exact != null -> connectToDevice(exact)
+                autoConnect && devices.size == 1 -> {
+                    val device = devices.single()
+                    if (tagAddressMismatch) {
+                        showStatus("NFC 标签地址与当前墨水屏不一致，正在连接 ${device.name}…")
+                    }
+                    connectToDevice(device)
+                    if (tagAddressMismatch) {
+                        showStatus("已连接 ${device.name}。NFC 标签地址已失效，请在「更多」中重新写入 NFC 标签。")
+                    }
+                }
                 else -> _state.update {
-                    it.copy(deviceChoices = devices, status = "发现 ${devices.size} 台 FreeInk 墨水屏")
+                    it.copy(
+                        deviceChoices = devices,
+                        status = if (tagAddressMismatch) {
+                            "NFC 标签地址未匹配到设备，发现 ${devices.size} 台 FreeInk 墨水屏，请选择"
+                        } else {
+                            "发现 ${devices.size} 台 FreeInk 墨水屏"
+                        },
+                    )
                 }
             }
         }

@@ -155,7 +155,7 @@ CMD  03 03 <crc32>                 -> 83 03 00
 Boards with NFC (e.g. ZKC42VM-NA, ZKC21V-N) stay in `ULTRA_DEEP_SLEEP` with BLE
 off until an NFC RF field pulls `GPIO2` low (~120 ms). The application
 starts BLE after a default 5-second startup grace period and advertises
-for 30 seconds. After a normal App disconnect it returns to ultra-deep sleep.
+for 60 seconds. After a normal App disconnect it returns to ultra-deep sleep.
 Bootloader recovery mode advertises continuously.
 
 The Android app or an NFC tool provisions the onboard Type 2 NFC EEPROM

@@ -49,8 +49,10 @@ static void nfc_gpio_isr(void *om_reg, drv_event_t event, void *int_status, void
     (void)om_reg;
     (void)event;
     uint32_t mask = GPIO_MASK(PAD_NFC_IRQ);
-    /* The release edge wakes the idle CPU so it can retry sleep. */
-    if (((uint32_t)int_status & mask) && !((uint32_t)data & mask) && s_nfc_wake_cb) {
+    /* Act on the release edge (FD/GPIO2 back high). While the field is
+       present pm_nfc_sleep_check() keeps the CPU in idle; the release edge
+       wakes it and gives the board a fresh advertising window. */
+    if (((uint32_t)int_status & mask) && ((uint32_t)data & mask) && s_nfc_wake_cb) {
         s_nfc_wake_cb();
     }
 }

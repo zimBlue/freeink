@@ -100,7 +100,7 @@ python3 firmware/tools/release.py release -j4
 | `BOARD=ZKC21V / ZKC42V` | 选板（引脚、分辨率、LED 能力） |
 | `PM=1 / 0` | 启用/关闭主循环 PM 睡眠（默认 `1` 开启，刷屏前自动 `pm_sleep_prevent` 并重初始化 SPI1） |
 | `NFC_WAKE=1 / 0` | 启用/关闭 NFC（`GPIO2` 低电平）唤醒 + 定时 `ULTRA_DEEP_SLEEP`（默认 `1` 开启） |
-| `BLE_WINDOW_MS=…` | 上电/NFC 唤醒后的蓝牙广播窗口毫秒数（默认 `30000` 即 30 秒；断开连接后直接休眠） |
+| `BLE_WINDOW_MS=…` | 上电/NFC 唤醒后的蓝牙广播窗口毫秒数（默认 `60000` 即 60 秒；断开连接后直接休眠） |
 | `STARTUP_GRACE_MS=…` | 上电、NFC 唤醒或复位后的正式启动缓冲时间，默认 `5000` 毫秒。缓冲结束后才初始化 BLE 和低功耗流程 |
 | `EPDDBG=1` | DONE 通知多带 12 字节调试尾巴（等 BUSY 超时位图、耗时、BUSY 电平、SPI 错误计数） |
 | `SDK_ROOT=…` | 默认用仓库内 `sdk/`（BSD-3，出处见 `sdk/NOTICE`）；也可指向完整官方 SDK（OnMicro/OM6626_SDK） |
