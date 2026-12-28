@@ -1,6 +1,9 @@
 package com.freeink.app.ui
 
 import android.app.Activity
+import android.content.ActivityNotFoundException
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -27,17 +30,15 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.dp
 import com.freeink.app.BoardType
+import com.freeink.app.FirmwareUpdatePhase
 import com.freeink.app.FreeInkViewModel
+import com.freeink.app.NfcAction
 import com.freeink.app.UiState
 import com.freeink.app.ble.BlePhase
 import com.freeink.app.cards.StatusCardKind
@@ -52,7 +53,11 @@ fun MoreScreen(
 ) {
     val selectedStatusBoard = state.statusBoard ?: state.board
     val moreActive = state.uploadActive && state.uploadSource == "more"
-    var showFirmwarePlaceholder by remember { mutableStateOf(false) }
+    val firmware = state.firmwareUpdate
+    val selection = firmware.selection
+    val firmwarePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        viewModel.onFirmwareDocumentSelected(uri)
+    }
 
     Column(
         modifier = Modifier
@@ -68,9 +73,23 @@ fun MoreScreen(
         ) {
             Text("更多功能", style = MaterialTheme.typography.headlineSmall)
             Text(
-                "当前：${state.board.label}",
+                "当前：${state.ble.name ?: state.board.label}",
                 style = MaterialTheme.typography.bodySmall,
             )
+        }
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text("屏幕操作", style = MaterialTheme.typography.titleMedium)
+                Text("将当前连接的墨水屏刷成全白。", style = MaterialTheme.typography.bodySmall)
+                CompactActionButton(
+                    label = if (state.clearing) "清屏中…" else "清空屏幕",
+                    enabled = state.displayAvailable,
+                    onClick = viewModel::clear,
+                )
+            }
         }
         Text("选择内容 → 预览 → 上传", style = MaterialTheme.typography.bodySmall)
 
@@ -193,9 +212,7 @@ fun MoreScreen(
                 ) {
                     Button(
                         onClick = { viewModel.sendStatusPreview() },
-                        enabled = state.ble.phase == BlePhase.CONNECTED &&
-                            state.statusBitmap != null &&
-                            !moreActive,
+                        enabled = state.displayAvailable && state.statusBitmap != null,
                         modifier = Modifier.weight(1f),
                     ) {
                         Text(if (moreActive) "上传中…" else "上传")
@@ -223,13 +240,39 @@ fun MoreScreen(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Text("固件", style = MaterialTheme.typography.titleMedium)
-                CompactActionButton("固件更新") {
-                    showFirmwarePlaceholder = true
+                when (firmware.phase) {
+                    FirmwareUpdatePhase.CHECKING,
+                    FirmwareUpdatePhase.UPDATING -> {
+                        if (selection != null && firmware.written > 0) {
+                            val progress = firmware.written.toFloat() / selection.image.size
+                            LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
+                            Text("已写入 ${(progress * 100).toInt()}%", style = MaterialTheme.typography.bodySmall)
+                        } else {
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        }
+                    }
+                    else -> {
+                        Text(
+                            if (state.ble.phase == BlePhase.CONNECTED) {
+                                "从手机选择对应板型的 OTA 固件（*_app.bin）。"
+                            } else {
+                                "连接目标墨水屏后可更新固件。"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        CompactActionButton("固件更新", enabled = state.deviceAvailable) {
+                            if (viewModel.beginFirmwareSelection()) {
+                                try {
+                                    firmwarePicker.launch(arrayOf("*/*"))
+                                } catch (_: ActivityNotFoundException) {
+                                    viewModel.onFirmwareDocumentSelected(null)
+                                    viewModel.showStatus("无法打开系统文件选择器")
+                                }
+                            }
+                        }
+                    }
                 }
-                Text(
-                    "固件更新功能正在开发中，当前版本仅预留入口。",
-                    style = MaterialTheme.typography.bodySmall,
-                )
+                firmware.message?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
             }
         }
 
@@ -239,31 +282,53 @@ fun MoreScreen(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Text("NFC", style = MaterialTheme.typography.titleMedium)
-                CompactActionButton("写入一碰启动 NFC 标签") {
-                    viewModel.startNfcWrite(activity)
-                }
                 if (state.ble.phase != BlePhase.CONNECTED) {
+                    Text("预览与写入标签使用的板型", style = MaterialTheme.typography.bodySmall)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        BoardType.entries.forEach { board ->
+                            FilterChip(
+                                selected = state.board == board,
+                                onClick = { viewModel.selectBoard(board) },
+                                label = { Text(board.label) },
+                            )
+                        }
+                    }
                     Text(
-                        "未连接时写 NFC 会使用预设地址；连接后自动使用当前设备真实地址和名称。",
+                        "连接目标墨水屏后再写入标签，才能用 NFC 直连这台设备。",
                         style = MaterialTheme.typography.bodySmall,
                     )
+                }
+                val waitingForTag = state.nfcAction == NfcAction.WRITE
+                CompactActionButton(
+                    label = if (waitingForTag) "取消写入" else "写入一碰启动 NFC 标签",
+                    enabled = !firmware.active &&
+                        (waitingForTag || (state.nfcAction == NfcAction.NONE && !state.connectionBusy)),
+                ) {
+                    if (waitingForTag) viewModel.cancelNfcReader(activity) else viewModel.startNfcWrite(activity)
                 }
             }
         }
         Spacer(modifier = Modifier.height(4.dp))
     }
 
-    if (showFirmwarePlaceholder) {
+    if (firmware.phase == FirmwareUpdatePhase.CONFIRMING && selection != null) {
         AlertDialog(
-            onDismissRequest = { showFirmwarePlaceholder = false },
-            title = { Text("固件更新") },
+            onDismissRequest = viewModel::cancelFirmwareConfirmation,
+            title = { Text("确认固件更新") },
             text = {
-                Text("固件更新功能正在开发中，暂未开放。当前仅预留入口，不会对墨水屏执行任何操作。")
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("${firmware.deviceName.orEmpty()} · ${firmware.address.orEmpty()}")
+                    Text(selection.name)
+                    val currentVersion = selection.currentVersion.takeIf { it != 0L }?.toString() ?: "未安装"
+                    Text("${selection.image.boardName} · 版本号 $currentVersion → ${selection.image.versionCode}")
+                    Text("更新会重启墨水屏，更新期间请保持 App 在前台。")
+                }
             },
             confirmButton = {
-                TextButton(onClick = { showFirmwarePlaceholder = false }) {
-                    Text("知道了")
-                }
+                TextButton(onClick = viewModel::startFirmwareUpdate) { Text("开始更新") }
+            },
+            dismissButton = {
+                TextButton(onClick = viewModel::cancelFirmwareConfirmation) { Text("取消") }
             },
         )
     }
@@ -272,10 +337,12 @@ fun MoreScreen(
 @Composable
 private fun CompactActionButton(
     label: String,
+    enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
     OutlinedButton(
         onClick = onClick,
+        enabled = enabled,
         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
         modifier = Modifier.height(40.dp),
     ) {

@@ -1,14 +1,13 @@
 package com.freeink.app.nfc
 
+import android.content.Intent
+import android.nfc.NfcAdapter
 import android.nfc.NdefMessage
 import android.nfc.NdefRecord
 import android.nfc.Tag
-import android.nfc.NfcAdapter
 import android.nfc.tech.Ndef
 import android.nfc.tech.NdefFormatable
 import android.net.Uri
-import android.os.Parcelable
-import android.content.Intent
 
 object NfcTagContract {
     const val ANDROID_PACKAGE = "com.freeink.app"
@@ -53,13 +52,12 @@ object NfcTagContract {
     }
 
     fun parseIntent(intent: Intent?): TagLaunchInfo? {
-        if (intent?.action != NfcAdapter.ACTION_NDEF_DISCOVERED) {
-            return null
-        }
-        val uri = intent.data ?: return null
-        if (uri.scheme != SCHEME || uri.host != HOST) {
-            return null
-        }
+        if (intent?.action != NfcAdapter.ACTION_NDEF_DISCOVERED) return null
+        return intent.data?.let(::parseUri)
+    }
+
+    private fun parseUri(uri: Uri): TagLaunchInfo? {
+        if (uri.scheme != SCHEME || uri.host != HOST) return null
         return TagLaunchInfo(
             address = uri.getQueryParameter("addr")?.uppercase(),
             name = uri.getQueryParameter("name"),
@@ -67,6 +65,11 @@ object NfcTagContract {
             height = uri.getQueryParameter("h")?.toIntOrNull(),
         )
     }
+
+    private fun parseMessage(message: NdefMessage): TagLaunchInfo? =
+        message.records.firstNotNullOfOrNull { record ->
+            runCatching { record.toUri() }.getOrNull()?.let(::parseUri)
+        }
 
     private class NonRetryableNfcException(message: String) : Exception(message)
 
@@ -127,25 +130,14 @@ object NfcTagContract {
 
     fun readLaunchInfo(tag: Tag): TagLaunchInfo? {
         val ndef = Ndef.get(tag) ?: return null
+        ndef.cachedNdefMessage?.let { return parseMessage(it) }
+
         return runCatching {
             ndef.connect()
             try {
-                val message = ndef.ndefMessage ?: ndef.cachedNdefMessage
-                    ?: return@runCatching null
-                message.records.mapNotNull { record ->
-                    runCatching { record.toUri() }.getOrNull()
-                }.firstOrNull { uri ->
-                    uri.scheme == SCHEME && uri.host == HOST
-                }?.let { uri ->
-                    TagLaunchInfo(
-                        address = uri.getQueryParameter("addr")?.uppercase(),
-                        name = uri.getQueryParameter("name"),
-                        width = uri.getQueryParameter("w")?.toIntOrNull(),
-                        height = uri.getQueryParameter("h")?.toIntOrNull(),
-                    )
-                }
+                ndef.ndefMessage?.let(::parseMessage)
             } finally {
-                ndef.close()
+                runCatching { ndef.close() }
             }
         }.getOrNull()
     }
@@ -161,34 +153,9 @@ object NfcTagContract {
         return readLaunchInfo(tag) ?: TagLaunchInfo(null, null, null, null)
     }
 
-    fun parseRawNdefIntent(intent: Intent?): TagLaunchInfo? {
-        val messages = intent?.parcelableArray<Parcelable>(NfcIntentKeys.EXTRA_NDEF_MESSAGES)
-            ?: return null
-        for (parcelable in messages) {
-            val message = parcelable as? android.nfc.NdefMessage ?: continue
-            for (record in message.records) {
-                val uri = runCatching { record.toUri() }.getOrNull() ?: continue
-                if (uri.scheme == SCHEME && uri.host == HOST) {
-                    return TagLaunchInfo(
-                        address = uri.getQueryParameter("addr")?.uppercase(),
-                        name = uri.getQueryParameter("name"),
-                        width = uri.getQueryParameter("w")?.toIntOrNull(),
-                        height = uri.getQueryParameter("h")?.toIntOrNull(),
-                    )
-                }
-            }
-        }
-        return null
-    }
-}
-
-private object NfcIntentKeys {
-    const val EXTRA_NDEF_MESSAGES = "android.nfc.extra.NDEF_MESSAGES"
-}
-
-private inline fun <reified T : Parcelable> Intent.parcelableArray(key: String): Array<T>? {
     @Suppress("DEPRECATION")
-    val value = getParcelableArrayExtra(key) ?: return null
-    @Suppress("UNCHECKED_CAST")
-    return value as? Array<T>
+    fun parseRawNdefIntent(intent: Intent?): TagLaunchInfo? =
+        intent?.getParcelableArrayExtra(NfcAdapter.EXTRA_NDEF_MESSAGES)?.firstNotNullOfOrNull {
+            (it as? NdefMessage)?.let(::parseMessage)
+        }
 }

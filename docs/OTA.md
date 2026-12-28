@@ -19,7 +19,14 @@ Boot 支持逐块确认及高速窗口传输，擦除、写入和 DMA 回读均�
 
 固件安装包从 `0x404000` 开始，全长 475,136 字节。覆盖原厂 recovery 和原厂 App 的已知镜像范围，因此首次安装前需保存每块设备自己的完整可读 Flash 备份。OTA 镜像从 `0x434000` 开始，最长 270,336 字节。OTA 擦写仅发生在 App 和两个状态扇区，Flash 驱动使用相对于 `0x400000` 的偏移。
 
-## Android 下载接口
+## Android App 本地更新
+
+1. 将对应板型的 `freeink_ZKC21V_app.bin` 或 `freeink_ZKC42V_app.bin` 复制到手机。
+2. 在 FreeInk 连接目标墨水屏，打开「更多 → 固件更新」选取镜像。安装包 `*_install.bin` 用于 J-Link 首次安装。
+3. 确认文件和目标设备后开始更新。App 支持刷入相同版本号的镜像，重启后会重新连接同一蓝牙地址并读取固件状态。
+4. 如果写入中断，在设备页重新连接仍在广播的墨水屏，然后重新选择镜像开始更新。
+
+## 发布清单
 
 最新版本清单位于仓库 `firmware/releases/latest.json`。
 
@@ -43,7 +50,7 @@ https://raw.githubusercontent.com/zxcirr/freeink/master/firmware/releases/latest
 | `sha256` | OTA 文件的 SHA-256 十六进制字符串 |
 | `installUrl` / `installSha256` | 首次 J-Link 安装包路径及摘要 |
 
-Android 根据 `FW_INFO` 返回的 `boardId` 选择 `boards` 对应条目，比较 `versionCode`，下载 `url` 并检查大小、SHA-256 和 CRC32。BLE 升级使用 `url` 的 App 镜像，`installUrl` 用于首次 J-Link 安装。
+清单可按 `boardId` 找到对应板型的 `url`，并用文件大小、SHA-256 和 CRC32 校验下载的镜像。BLE 升级使用 `url` 的 App 镜像，`installUrl` 用于首次 J-Link 安装。
 
 ## BLE 升级协议 v1
 
@@ -79,7 +86,7 @@ CMD Notify  [opcode | 0x80, seq u8, status u8, payload...]
 | 8 | u16 | 可发送的最大 DFU 数据字节数，App 模式为 0 |
 | 10 | u32 | App 镜像最大字节数（270336） |
 
-Android 在启用清屏、传图等功能前应先发送 `FW_INFO`。当 mode 为 1 时，界面应显示固件恢复模式并允许下载、更新固件。此时兼容用的图片 `INFO (0x01)` 仍返回面板尺寸，但 maxChunk 为 0，图片 BEGIN (0x02) 会返回 STATE (0x05)。当有效镜像及可启动标志同时为 1 时，可以通过 DFU_ABORT 返回现有 App，否则需要重新写入完整 App。连接旧版固件时，只有明确不支持 FW_INFO 且图片 INFO 返回有效的非零 maxChunk，才走旧版传图流程。
+Android 在更新固件前通过 `FW_INFO` 检查运行模式和板型。Boot 模式下兼容用的图片 `INFO (0x01)` 仍返回面板尺寸，maxChunk 为 0，图片 BEGIN (0x02) 返回 STATE (0x05)。App 在该模式显示固件恢复入口。当有效镜像及可启动标志同时为 1 时，协议支持通过 DFU_ABORT 返回现有 App，否则需要重新写入完整 App。
 
 ### 状态码
 

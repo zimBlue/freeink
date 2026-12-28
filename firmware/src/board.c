@@ -23,7 +23,8 @@ static const gpio_config_t gpio_config[] = {
        drv_spi_transfer TX polling). */
     {OM_GPIO0, PAD_EPD_EN,   GPIO_DIR_OUTPUT, GPIO_LEVEL_HIGH, GPIO_TRIG_NONE},
     {OM_GPIO0, PAD_EPD_BUSY, GPIO_DIR_INPUT,  GPIO_LEVEL_HIGH, GPIO_TRIG_NONE},
-    {OM_GPIO0, PAD_NFC_IRQ,  GPIO_DIR_INPUT,  GPIO_LEVEL_HIGH, GPIO_TRIG_FALLING_EDGE},
+    {OM_GPIO0, PAD_NFC_IRQ,  GPIO_DIR_INPUT,  GPIO_LEVEL_HIGH,
+     NFC_WAKE_ENABLE ? GPIO_TRIG_RISING_FAILING_EDGE : GPIO_TRIG_NONE},
     /* Keep NFC VCC off: RF energy harvesting drives FD (GPIO2) low on its own. */
     {OM_GPIO0, PAD_NFC_EN,   GPIO_DIR_OUTPUT, GPIO_LEVEL_LOW,  GPIO_TRIG_NONE},
 };
@@ -47,18 +48,9 @@ static void nfc_gpio_isr(void *om_reg, drv_event_t event, void *int_status, void
 {
     (void)om_reg;
     (void)event;
-    (void)data;
-    if (((uint32_t)int_status & GPIO_MASK(PAD_NFC_IRQ)) && s_nfc_wake_cb) {
-        s_nfc_wake_cb();
-    }
-}
-
-static void nfc_pmu_wakeup_isr(void *om_reg, drv_event_t event, void *int_status, void *data)
-{
-    (void)om_reg;
-    (void)event;
-    (void)data;
-    if (((uint32_t)int_status & GPIO_MASK(PAD_NFC_IRQ)) && s_nfc_wake_cb) {
+    uint32_t mask = GPIO_MASK(PAD_NFC_IRQ);
+    /* The release edge wakes the idle CPU so it can retry sleep. */
+    if (((uint32_t)int_status & mask) && !((uint32_t)data & mask) && s_nfc_wake_cb) {
         s_nfc_wake_cb();
     }
 }
@@ -114,20 +106,16 @@ void board_nfc_wakeup_init(void (*on_wake)(void))
 {
     s_nfc_wake_cb = on_wake;
     drv_gpio_register_isr_callback(OM_GPIO0, nfc_gpio_isr);
-    drv_pmu_wakeup_pin_register_callback(nfc_pmu_wakeup_isr);
-    drv_pmu_wakeup_pin_set(GPIO_MASK(PAD_NFC_IRQ), PMU_PIN_WAKEUP_LOW_LEVEL);
 }
 
-void board_nfc_clear_latch(void)
+bool board_nfc_field_active(void)
 {
-    uint32_t mask = GPIO_MASK(PAD_NFC_IRQ);
-    REGW1(&OM_PMU->MISC_CTRL, PMU_MISC_CTRL_CLR_PMU_INT_MASK);
-    while (OM_PMU->MISC_CTRL & PMU_MISC_CTRL_CLR_PMU_INT_MASK)
-        ;
-    while (OM_PMU->STATUS_READ & PMU_STATUS_READ_CLR_PMU_INT_SYNC_APB_MASK)
-        ;
-    drv_gpio_control(OM_GPIO0, GPIO_CONTROL_CLEAR_INT, (void *)mask);
-    NVIC_ClearPendingIRQ(PIN_WAKEUP_IRQn);
+    return drv_gpio_read(OM_GPIO0, GPIO_MASK(PAD_NFC_IRQ)) == 0;
+}
+
+void board_nfc_arm_wakeup(void)
+{
+    drv_pmu_wakeup_pin_set(GPIO_MASK(PAD_NFC_IRQ), PMU_PIN_WAKEUP_LOW_LEVEL);
 }
 
 void board_init(void)

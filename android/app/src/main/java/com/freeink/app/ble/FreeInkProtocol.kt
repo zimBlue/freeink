@@ -27,7 +27,15 @@ object FreeInkProtocol {
         val sequence: Int,
         val status: Int,
         val payload: ByteArray,
-    )
+    ) {
+        fun requireOk(): Reply {
+            check(status == STATUS_OK) {
+                val command = (opcode and 0x7F).toString(16)
+                "设备拒绝命令 0x$command：${statusName(status)}"
+            }
+            return this
+        }
+    }
 
     data class DeviceInfo(
         val version: Int,
@@ -52,9 +60,9 @@ object FreeInkProtocol {
         )
     }
 
-    fun crc32(data: ByteArray): Long {
+    fun crc32(data: ByteArray, offset: Int = 0, length: Int = data.size - offset): Long {
         val crc = CRC32()
-        crc.update(data)
+        crc.update(data, offset, length)
         return crc.value
     }
 
@@ -87,6 +95,11 @@ object FreeInkProtocol {
         0x03 -> "CRC"
         0x04 -> "SIZE"
         0x05 -> "STATE"
+        0x06 -> "FLASH"
         else -> "0x${status.toString(16).uppercase()}"
     }
 }
+
+internal open class BleTransportException(message: String) : IllegalStateException(message)
+
+internal class BleReplyTimeout : BleTransportException("等待设备响应超时")

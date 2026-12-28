@@ -3,13 +3,17 @@ package com.freeink.app
 import android.Manifest
 import android.app.Activity
 import android.app.Application
+import android.bluetooth.BluetoothAdapter
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
+import android.provider.OpenableColumns
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -29,18 +33,20 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.CalendarMonth
-import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Nfc
 import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.TextFields
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -62,6 +68,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -78,6 +85,7 @@ import androidx.lifecycle.viewModelScope
 import com.freeink.app.ble.BleDeviceCandidate
 import com.freeink.app.ble.BlePhase
 import com.freeink.app.ble.BleState
+import com.freeink.app.ble.FirmwareImage
 import com.freeink.app.ble.FreeInkBleManager
 import com.freeink.app.cards.CalendarCardRenderer
 import com.freeink.app.cards.CalendarOnlineClient
@@ -98,6 +106,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -105,6 +114,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.time.LocalDate
@@ -121,6 +131,32 @@ enum class NfcAction {
     NONE,
     WAKE,
     WRITE,
+    WRITING,
+}
+
+enum class FirmwareUpdatePhase {
+    IDLE,
+    PICKING,
+    CHECKING,
+    CONFIRMING,
+    UPDATING,
+}
+
+data class FirmwareSelection(
+    val name: String,
+    val image: FirmwareImage,
+    val currentVersion: Long,
+)
+
+data class FirmwareUpdateState(
+    val phase: FirmwareUpdatePhase = FirmwareUpdatePhase.IDLE,
+    val address: String? = null,
+    val deviceName: String? = null,
+    val selection: FirmwareSelection? = null,
+    val written: Int = 0,
+    val message: String? = null,
+) {
+    val active: Boolean get() = phase != FirmwareUpdatePhase.IDLE
 }
 
 enum class BoardType(
@@ -161,14 +197,23 @@ data class UiState(
     val uploadSent: Int = 0,
     val uploadTotal: Int = 0,
     val uploadRefreshing: Boolean = false,
-    val scanResults: List<BleDeviceCandidate> = emptyList(),
+    val deviceChoices: List<BleDeviceCandidate> = emptyList(),
+    val connectionBusy: Boolean = false,
     val statusBitmap: Bitmap? = null,
     val statusBoard: BoardType? = null,
     val statusBitmapBoard: BoardType? = null,
     val statusLabel: String? = null,
     val uploadSource: String? = null,
     val uploadActive: Boolean = false,
-)
+    val clearing: Boolean = false,
+    val firmwareUpdate: FirmwareUpdateState = FirmwareUpdateState(),
+) {
+    val deviceAvailable: Boolean
+        get() = ble.phase == BlePhase.CONNECTED && !connectionBusy && !uploadActive &&
+            !clearing && !firmwareUpdate.active && nfcAction == NfcAction.NONE
+
+    val displayAvailable: Boolean get() = deviceAvailable && !ble.inBootloader
+}
 
 class FreeInkViewModel(application: Application) : AndroidViewModel(application) {
     private val _state = MutableStateFlow(UiState())
@@ -177,12 +222,13 @@ class FreeInkViewModel(application: Application) : AndroidViewModel(application)
     val ble = FreeInkBleManager(application)
     val nfc = NfcManager(application)
     private val tagStore = TagStore(application)
-    private var nfcAction = NfcAction.NONE
+    private var nfcReaderRequest = 0
+    private var pendingNfcTag: NfcTagContract.TagLaunchInfo? = null
     private var uploadJob: Job? = null
     private var imagePreviewJob: Job? = null
     private var imagePreviewGeneration = 0L
     private var connectJob: Job? = null
-    private var activeConnectKey: String? = null
+    private var activeNfcKey: String? = null
     private var backgroundDisconnectJob: Job? = null
     private var idleDisconnectJob: Job? = null
     private var lastActivityAt = 0L
@@ -191,18 +237,22 @@ class FreeInkViewModel(application: Application) : AndroidViewModel(application)
 
     companion object {
         private const val IDLE_DISCONNECT_MS = 120_000L
+        private const val NFC_RELEASE_DELAY_MS = 700L
     }
 
     init {
         var previousBlePhase = BlePhase.DISCONNECTED
         viewModelScope.launch {
             ble.state.collectLatest { bleState ->
+                val board = boardFromInfo(bleState)
+                val boardChanged = board != null && board != _state.value.board
                 _state.update { current ->
                     current.copy(
                         ble = bleState,
-                        board = boardFromInfo(bleState) ?: current.board,
+                        board = board ?: current.board,
                     )
                 }
+                if (boardChanged) scheduleImagePreview()
                 if (bleState.phase == BlePhase.CONNECTED &&
                     previousBlePhase != BlePhase.CONNECTED
                 ) {
@@ -231,11 +281,6 @@ class FreeInkViewModel(application: Application) : AndroidViewModel(application)
                 }
             }
         }
-        viewModelScope.launch {
-            ble.scanResults.collectLatest { results ->
-                _state.update { it.copy(scanResults = results) }
-            }
-        }
         tagStore.load()?.let { saved ->
             _state.update {
                 it.copy(
@@ -246,6 +291,7 @@ class FreeInkViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun selectScreen(screen: AppScreen) {
+        if (_state.value.firmwareUpdate.active) return
         _state.update { it.copy(screen = screen) }
     }
 
@@ -263,20 +309,20 @@ class FreeInkViewModel(application: Application) : AndroidViewModel(application)
         hostResumed = false
         idleDisconnectJob?.cancel()
         idleDisconnectJob = null
-        if (externalFlowActive)
+        if (externalFlowActive || _state.value.firmwareUpdate.active)
             return
         backgroundDisconnectJob?.cancel()
         backgroundDisconnectJob = viewModelScope.launch {
             delay(3000)
             while (hostResumed == false && externalFlowActive == false &&
                 ble.state.value.phase == BlePhase.CONNECTED &&
-                (_state.value.uploadRefreshing ||
+                (_state.value.clearing || _state.value.uploadRefreshing ||
                     (_state.value.uploadTotal > 0 &&
                         _state.value.uploadSent < _state.value.uploadTotal))
             ) {
                 delay(1000)
             }
-            if (!hostResumed && !externalFlowActive &&
+            if (!hostResumed && !externalFlowActive && !_state.value.firmwareUpdate.active &&
                 ble.state.value.phase == BlePhase.CONNECTED
             ) {
                 ble.disconnect()
@@ -295,7 +341,7 @@ class FreeInkViewModel(application: Application) : AndroidViewModel(application)
 
     private fun armIdleDisconnect() {
         idleDisconnectJob?.cancel()
-        if (!hostResumed || ble.state.value.phase != BlePhase.CONNECTED) return
+        if (!hostResumed || _state.value.firmwareUpdate.active || ble.state.value.phase != BlePhase.CONNECTED) return
         if (lastActivityAt == 0L) lastActivityAt = SystemClock.elapsedRealtime()
         idleDisconnectJob = viewModelScope.launch {
             while (true) {
@@ -308,7 +354,7 @@ class FreeInkViewModel(application: Application) : AndroidViewModel(application)
                     return@launch
                 }
                 val current = _state.value
-                val busy = externalFlowActive ||
+                val busy = externalFlowActive || current.firmwareUpdate.active || current.clearing ||
                     current.uploadRefreshing ||
                     (current.uploadTotal > 0 && current.uploadSent < current.uploadTotal)
                 if (busy) {
@@ -357,62 +403,93 @@ class FreeInkViewModel(application: Application) : AndroidViewModel(application)
             ?: NfcTagContract.parseRawNdefIntent(intent)
             ?: NfcTagContract.parseTechIntent(intent)
             ?: return
-        val board = boardFromTag(info.width, info.height, info.name)
-        _state.update {
-            it.copy(
-                board = board,
-                status = "NFC 已读取 ${info.name ?: "FreeInk 墨水屏"}，正在连接",
-            )
+        connectFromNfc(info)
+    }
+
+    fun onBluetoothPermissionsResult(granted: Boolean) {
+        val info = pendingNfcTag
+        pendingNfcTag = null
+        if (!granted) {
+            showStatus("蓝牙权限被拒绝，无法扫描墨水屏")
+        } else if (info != null) {
+            connectFromNfc(info)
         }
-        connect(info.address, info.name)
+    }
+
+    private fun connectFromNfc(info: NfcTagContract.TagLaunchInfo) {
+        if (_state.value.firmwareUpdate.active) return
+        selectScreen(AppScreen.HOME)
+        if (ble.state.value.phase != BlePhase.CONNECTED) {
+            val taggedBoard = BoardType.entries.firstOrNull {
+                info.width == it.width || info.height == it.height ||
+                    info.name?.startsWith(it.advertisedName, ignoreCase = true) == true
+            }
+            if (taggedBoard != null && taggedBoard != _state.value.board) selectBoard(taggedBoard)
+        }
+        val application = getApplication<Application>()
+        val canScan = requiredPermissions().all {
+            application.checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED
+        }
+        if (!canScan) {
+            pendingNfcTag = info
+            showStatus("已读到 NFC，请移开手机。允许蓝牙权限后即可连接。")
+            return
+        }
+        scanForDevices(autoConnect = true, nfcTag = info)
     }
 
     fun startNfcWake(activity: Activity) {
-        nfcAction = NfcAction.WAKE
-        _state.update { it.copy(nfcAction = nfcAction, status = "请将手机贴近墨水屏") }
+        if (_state.value.nfcAction != NfcAction.NONE || _state.value.connectionBusy ||
+            _state.value.firmwareUpdate.active
+        ) return
+        val request = ++nfcReaderRequest
+        _state.update {
+            it.copy(nfcAction = NfcAction.WAKE, deviceChoices = emptyList(), status = "等待 NFC 轻贴…")
+        }
         runCatching {
-            nfc.enableReaderMode(activity) {
-                val tagInfo = NfcTagContract.readLaunchInfo(it)
+            nfc.enableReaderMode(activity) { tag ->
+                val tagInfo = NfcTagContract.readLaunchInfo(tag)
                 activity.runOnUiThread {
-                    nfc.disableReaderMode(activity)
-                    nfcAction = NfcAction.NONE
-                    if (tagInfo != null) {
-                        val board = boardFromTag(tagInfo.width, tagInfo.height, tagInfo.name)
-                        _state.update { current ->
-                            current.copy(
-                                nfcAction = NfcAction.NONE,
-                                board = board,
-                                status = "NFC 已读取 ${tagInfo.name ?: board.advertisedName}，正在扫描蓝牙",
-                            )
-                        }
-                        connect(tagInfo.address, tagInfo.name)
-                    } else {
-                        _state.update { current ->
-                            current.copy(nfcAction = NfcAction.NONE, status = "已唤醒，正在扫描蓝牙")
-                        }
-                        connect(null, _state.value.board.advertisedName)
+                    if (request != nfcReaderRequest || _state.value.nfcAction != NfcAction.WAKE) {
+                        return@runOnUiThread
                     }
+                    nfc.disableReaderMode(activity)
+                    _state.update { it.copy(nfcAction = NfcAction.NONE) }
+                    connectFromNfc(tagInfo ?: NfcTagContract.TagLaunchInfo(null, null, null, null))
                 }
             }
         }.onFailure { error ->
-            nfcAction = NfcAction.NONE
             _state.update {
                 it.copy(nfcAction = NfcAction.NONE, status = error.message ?: "无法开启 NFC")
             }
         }
     }
 
+    fun cancelNfcReader(activity: Activity) {
+        val action = _state.value.nfcAction
+        if (action != NfcAction.WAKE && action != NfcAction.WRITE) return
+        nfcReaderRequest++
+        nfc.disableReaderMode(activity)
+        _state.update { it.copy(nfcAction = NfcAction.NONE, status = "已取消 NFC 操作") }
+    }
+
     fun startNfcWrite(activity: Activity) {
-        nfcAction = NfcAction.WRITE
-        _state.update { it.copy(nfcAction = nfcAction, status = "请将要写入的 NFC 标签贴近手机并保持不动") }
+        if (_state.value.nfcAction != NfcAction.NONE || _state.value.connectionBusy ||
+            _state.value.firmwareUpdate.active
+        ) return
+        val request = ++nfcReaderRequest
+        _state.update {
+            it.copy(nfcAction = NfcAction.WRITE, status = "请将要写入的 NFC 标签贴近手机并保持不动")
+        }
         runCatching {
             nfc.enableReaderMode(activity) { tag ->
                 activity.runOnUiThread {
-                    if (nfcAction != NfcAction.WRITE) return@runOnUiThread
-                    nfcAction = NfcAction.NONE
+                    if (request != nfcReaderRequest || _state.value.nfcAction != NfcAction.WRITE) {
+                        return@runOnUiThread
+                    }
                     _state.update {
                         it.copy(
-                            nfcAction = NfcAction.NONE,
+                            nfcAction = NfcAction.WRITING,
                             status = "已检测到 NFC 标签，正在写入，请保持不动…",
                         )
                     }
@@ -420,7 +497,6 @@ class FreeInkViewModel(application: Application) : AndroidViewModel(application)
                 }
             }
         }.onFailure { error ->
-            nfcAction = NfcAction.NONE
             _state.update {
                 it.copy(nfcAction = NfcAction.NONE, status = error.message ?: "无法开启 NFC")
             }
@@ -428,34 +504,29 @@ class FreeInkViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun writeNfc(activity: Activity, tag: android.nfc.Tag) {
-        val current = _state.value
-        val info = current.ble
-        val saved = tagStore.load()
-        val savedMatches = saved != null &&
-            saved.width == current.board.width &&
-            saved.height == current.board.height
-        val address = info.address?.takeIf { info.phase == BlePhase.CONNECTED }
-            ?: saved?.address?.takeIf { savedMatches && it.isNotBlank() }
-            ?: presetNfcAddress(current.board)
-        val name = info.name?.takeIf { info.phase == BlePhase.CONNECTED }
-            ?: saved?.name?.takeIf { savedMatches && it.isNotBlank() }
-            ?: current.board.advertisedName
+        val connected = ble.state.value.takeIf { it.phase == BlePhase.CONNECTED }
+        val board = connected?.let(::boardFromInfo) ?: _state.value.board
         val message = NfcTagContract.buildNdefMessage(
-            address = address,
-            name = name,
-            width = current.board.width,
-            height = current.board.height,
+            address = connected?.address ?: presetNfcAddress(board),
+            name = connected?.name ?: board.advertisedName,
+            width = board.width,
+            height = board.height,
         )
         viewModelScope.launch(Dispatchers.IO) {
             val result = NfcTagContract.writeToTag(tag, message)
             withContext(Dispatchers.Main) {
-                nfc.disableReaderMode(activity)
-                nfcAction = NfcAction.NONE
+                if (!activity.isDestroyed) nfc.disableReaderMode(activity)
                 _state.update {
                     it.copy(
                         nfcAction = NfcAction.NONE,
                         status = result.fold(
-                            onSuccess = { "NFC 写入成功（${message.toByteArray().size} 字节），现在回桌面碰一碰即可自动打开 App 并连接" },
+                            onSuccess = {
+                                if (connected != null) {
+                                    "NFC 写入成功。下次用手机轻贴后移开，即可连接这台墨水屏。"
+                                } else {
+                                    "NFC 写入成功。连接目标墨水屏后重新写入，即可用 NFC 直连该设备。"
+                                }
+                            },
                             onFailure = { error ->
                                 val detail = error.message?.takeIf { msg -> msg.isNotBlank() }
                                     ?: error.javaClass.simpleName
@@ -468,109 +539,241 @@ class FreeInkViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun scanBluetooth() {
-        connect(null, _state.value.board.advertisedName)
+    fun scanBluetooth(autoConnect: Boolean) {
+        if (_state.value.connectionBusy || _state.value.nfcAction != NfcAction.NONE) return
+        scanForDevices(autoConnect)
     }
 
-    fun scanBluetoothList() {
-        viewModelScope.launch {
-            runCatching { ble.discover(8000) }
-                .onSuccess {
-                    val found = ble.scanResults.value
-                    val freeInkCount = found.count { it.isFreeInk }
-                    _state.update {
-                        it.copy(
-                            status = if (freeInkCount == 0) {
-                                "扫描完成，发现 ${found.size} 个蓝牙设备；未发现 FreeInk 墨水屏，休眠时请先用 NFC 贴近唤醒"
-                            } else {
-                                "扫描完成，发现 ${found.size} 个蓝牙设备"
-                            },
-                        )
-                    }
-                }
-                .onFailure { error ->
-                    _state.update {
-                        it.copy(status = error.message ?: "蓝牙扫描失败")
-                    }
-                }
+    private fun scanForDevices(autoConnect: Boolean, nfcTag: NfcTagContract.TagLaunchInfo? = null) {
+        val targetAddress = nfcTag?.address?.takeIf { address ->
+            BluetoothAdapter.checkBluetoothAddress(address) &&
+                BoardType.entries.none { presetNfcAddress(it) == address }
         }
-    }
-
-    fun connectToDevice(address: String) {
-        viewModelScope.launch {
-            runCatching {
-                _state.update {
-                    it.copy(status = "正在连接 ${address}…")
-                }
-                ble.connectToDiscovered(address)
-                val info = ble.info()
-                tagStore.save(
-                    SavedTag(
-                        address = _state.value.ble.address.orEmpty(),
-                        name = _state.value.ble.name.orEmpty(),
-                        width = info.width,
-                        height = info.height,
-                    ),
+        val fromNfc = nfcTag != null
+        val status = if (fromNfc) {
+            "已读到 NFC，请移开手机，正在寻找墨水屏…"
+        } else {
+            "正在扫描附近的 FreeInk 墨水屏…"
+        }
+        startConnectionFlow(status, nfcKey = nfcTag?.let { targetAddress.orEmpty() }) {
+            val connected = ble.state.value
+            if (targetAddress != null &&
+                connected.phase == BlePhase.CONNECTED && connected.address == targetAddress
+            ) {
+                showStatus("已连接 ${connected.name ?: targetAddress}，请移开手机。")
+                return@startConnectionFlow
+            }
+            if (fromNfc) delay(NFC_RELEASE_DELAY_MS)
+            val devices = ble.discover(targetAddress, timeoutMs = if (fromNfc) 10_000 else 8_000)
+            when {
+                devices.isEmpty() -> showStatus(
+                    if (targetAddress != null) {
+                        "未发现 NFC 对应的墨水屏。请重新轻贴产品，读到标签后移开手机。"
+                    } else {
+                        "附近没有正在广播的 FreeInk 墨水屏。请用 NFC 轻贴产品后移开。"
+                    },
                 )
-                _state.update {
-                    it.copy(status = "已连接 ${_state.value.ble.name ?: address}")
-                }
-            }.onFailure { error ->
-                _state.update {
-                    it.copy(status = error.message ?: "连接失败")
+                autoConnect && devices.size == 1 -> connectToDevice(devices.single())
+                else -> _state.update {
+                    it.copy(deviceChoices = devices, status = "发现 ${devices.size} 台 FreeInk 墨水屏")
                 }
             }
         }
     }
 
-    private fun connect(address: String?, name: String?) {
-        val key = "${address.orEmpty()}|${name.orEmpty()}"
-        if (connectJob?.isActive == true && activeConnectKey == key) return
-        connectJob?.cancel()
-        activeConnectKey = key
+    fun selectDevice(device: BleDeviceCandidate) {
+        if (device !in _state.value.deviceChoices) return
+        startConnectionFlow("正在连接 ${device.name}…") {
+            connectToDevice(device)
+        }
+    }
+
+    fun dismissDeviceChoices() {
+        _state.update { it.copy(deviceChoices = emptyList()) }
+    }
+
+    private suspend fun connectToDevice(device: BleDeviceCandidate) {
+        showStatus("正在连接 ${device.name}…")
+        ble.connectToDiscovered(device.address)
+        val info = try {
+            ble.info()
+        } catch (error: Exception) {
+            ble.disconnect()
+            throw error
+        }
+        tagStore.save(
+            SavedTag(address = device.address, name = device.name, width = info.width, height = info.height),
+        )
+        showStatus(
+            if (info.maxChunk == 0) {
+                "已连接 ${device.name} 的恢复模式，可在「更多」更新固件。"
+            } else {
+                "已连接 ${device.name}"
+            },
+        )
+    }
+
+    private fun startConnectionFlow(status: String, nfcKey: String? = null, action: suspend () -> Unit) {
+        if (_state.value.firmwareUpdate.active) return
+        val previousJob = connectJob
+        if (nfcKey != null && nfcKey == activeNfcKey && previousJob?.isActive == true) return
+        previousJob?.cancel()
+        activeNfcKey = nfcKey
+        _state.update { it.copy(connectionBusy = true, deviceChoices = emptyList(), status = status) }
         connectJob = viewModelScope.launch {
-            runCatching {
-                ble.scanAndAutoConnect(address, name, 10_000)
-                val info = ble.info()
-                tagStore.save(
-                    SavedTag(
-                        address = _state.value.ble.address.orEmpty(),
-                        name = _state.value.ble.name.orEmpty(),
-                        width = info.width,
-                        height = info.height,
-                    ),
-                )
-                _state.update {
-                    it.copy(status = "已连接 ${_state.value.ble.name ?: "FreeInk"}")
-                }
-            }.onFailure { error ->
-                _state.update {
-                    it.copy(status = error.message ?: "连接失败")
-                }
+            try {
+                previousJob?.join()
+                action()
+            } catch (_: TimeoutCancellationException) {
+                showStatus("蓝牙连接超时，请用 NFC 轻贴产品后移开，再试一次。")
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: SecurityException) {
+                showStatus("请允许蓝牙权限后再连接墨水屏")
+            } catch (error: Exception) {
+                showStatus(error.message ?: "蓝牙连接失败")
+            } finally {
+                if (isActive) _state.update { it.copy(connectionBusy = false) }
             }
         }
     }
 
     fun disconnect() {
+        if (_state.value.firmwareUpdate.active) return
         connectJob?.cancel()
         connectJob = null
-        activeConnectKey = null
+        activeNfcKey = null
         idleDisconnectJob?.cancel()
         idleDisconnectJob = null
         ble.disconnect()
-        _state.update { it.copy(status = "已断开；墨水屏将自动休眠省电，再次使用请用 NFC 贴近唤醒") }
-    }
-
-    fun clear() {
-        viewModelScope.launch {
-            _state.update { it.copy(status = "正在清屏") }
-            runCatching { ble.clear() }
-                .onSuccess { _state.update { it.copy(status = "清屏完成") } }
-                .onFailure { error -> _state.update { it.copy(status = error.message ?: "清屏失败") } }
+        _state.update {
+            it.copy(
+                connectionBusy = false,
+                deviceChoices = emptyList(),
+                status = "已断开。再次使用时，请用 NFC 轻贴产品后移开。",
+            )
         }
     }
 
+    fun clear() {
+        if (!_state.value.displayAvailable) return
+        _state.update { it.copy(clearing = true, status = "正在清屏") }
+        viewModelScope.launch {
+            try {
+                ble.clear()
+                showStatus("清屏完成")
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                showStatus(error.message ?: "清屏失败")
+            } finally {
+                _state.update { it.copy(clearing = false) }
+            }
+        }
+    }
+
+    fun beginFirmwareSelection(): Boolean {
+        if (!_state.value.deviceAvailable) return false
+        val target = ble.state.value
+        val address = target.address ?: return false
+        backgroundDisconnectJob?.cancel()
+        idleDisconnectJob?.cancel()
+        _state.update {
+            it.copy(
+                firmwareUpdate = FirmwareUpdateState(
+                    phase = FirmwareUpdatePhase.PICKING,
+                    address = address,
+                    deviceName = target.name ?: address,
+                ),
+            )
+        }
+        return true
+    }
+
+    fun onFirmwareDocumentSelected(uri: Uri?) {
+        val update = _state.value.firmwareUpdate
+        if (update.phase != FirmwareUpdatePhase.PICKING) return
+        val address = update.address ?: return
+        if (uri == null) {
+            finishFirmwareUpdate()
+            return
+        }
+
+        _state.update {
+            it.copy(firmwareUpdate = update.copy(phase = FirmwareUpdatePhase.CHECKING, message = "正在检查固件…"))
+        }
+        viewModelScope.launch {
+            try {
+                val device = ble.firmwareInfo(address)
+                val (name, image) = withContext(Dispatchers.IO) {
+                    val resolver = getApplication<Application>().contentResolver
+                    val file = resolver.openInputStream(uri) ?: error("无法打开固件文件")
+                    val image = file.use { FirmwareImage.read(it) }
+                    val name = runCatching {
+                        resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+                            if (it.moveToFirst()) it.getString(0) else null
+                        }
+                    }.getOrNull() ?: "固件文件"
+                    name to image
+                }
+                image.checkFor(device)
+                _state.update {
+                    it.copy(
+                        firmwareUpdate = update.copy(
+                            phase = FirmwareUpdatePhase.CONFIRMING,
+                            selection = FirmwareSelection(name, image, device.versionCode),
+                        ),
+                    )
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                finishFirmwareUpdate(error.message ?: "无法读取固件")
+            }
+        }
+    }
+
+    fun cancelFirmwareConfirmation() {
+        if (_state.value.firmwareUpdate.phase == FirmwareUpdatePhase.CONFIRMING) finishFirmwareUpdate()
+    }
+
+    fun startFirmwareUpdate() {
+        val update = _state.value.firmwareUpdate
+        if (update.phase != FirmwareUpdatePhase.CONFIRMING) return
+        val address = update.address ?: return
+        val selection = update.selection ?: return
+        _state.update {
+            it.copy(firmwareUpdate = update.copy(phase = FirmwareUpdatePhase.UPDATING, message = "正在准备更新…"))
+        }
+        viewModelScope.launch {
+            try {
+                val running = ble.updateFirmware(
+                    address = address,
+                    image = selection.image,
+                    onStatus = { message ->
+                        _state.update { it.copy(firmwareUpdate = it.firmwareUpdate.copy(message = message)) }
+                    },
+                    onProgress = { written ->
+                        _state.update { it.copy(firmwareUpdate = it.firmwareUpdate.copy(written = written)) }
+                    },
+                )
+                finishFirmwareUpdate("更新完成，已确认设备启动（版本号 ${running.versionCode}）。")
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                finishFirmwareUpdate("更新未完成。${error.message ?: "请重新连接设备后重试。"}")
+            }
+        }
+    }
+
+    private fun finishFirmwareUpdate(message: String? = null) {
+        _state.update { it.copy(firmwareUpdate = FirmwareUpdateState(message = message)) }
+        lastActivityAt = SystemClock.elapsedRealtime()
+        if (hostResumed) armIdleDisconnect() else onHostStop()
+    }
+
     fun abort() {
+        if (_state.value.firmwareUpdate.active) return
         val wasActive = _state.value.uploadActive
         uploadJob?.cancel()
         uploadJob = null
@@ -777,6 +980,11 @@ class FreeInkViewModel(application: Application) : AndroidViewModel(application)
         sourceTag: String? = null,
     ) {
         val current = _state.value
+        if (current.firmwareUpdate.active || current.clearing) return
+        if (current.ble.inBootloader) {
+            showStatus("设备处于固件恢复模式，请在「更多」中更新固件。")
+            return
+        }
         uploadJob?.cancel()
         _state.update {
             it.copy(
@@ -812,18 +1020,16 @@ class FreeInkViewModel(application: Application) : AndroidViewModel(application)
                 )
                 withContext(Dispatchers.Main) {
                     _state.update { it.copy(status = "开始传输") }
-                }
-                ble.upload(result.wirePayload) { progress ->
-                    _state.update {
-                        it.copy(
-                            uploadSent = progress.sent,
-                            uploadTotal = progress.total,
-                            uploadRefreshing = progress.refreshing,
-                            status = progress.message.ifBlank { "正在传输" },
-                        )
+                    ble.upload(result.wirePayload) { progress ->
+                        _state.update {
+                            it.copy(
+                                uploadSent = progress.sent,
+                                uploadTotal = progress.total,
+                                uploadRefreshing = progress.refreshing,
+                                status = progress.message.ifBlank { "正在传输" },
+                            )
+                        }
                     }
-                }
-                withContext(Dispatchers.Main) {
                     _state.update {
                         it.copy(
                             uploadActive = false,
@@ -942,15 +1148,6 @@ class FreeInkViewModel(application: Application) : AndroidViewModel(application)
         BoardType.ZKC42V -> "A5:5A:00:00:42:C0"
     }
 
-    private fun boardFromTag(width: Int?, height: Int?, name: String?): BoardType =
-        when {
-            width == BoardType.ZKC21V.width || name?.startsWith("ZKC21V") == true ->
-                BoardType.ZKC21V
-            height == BoardType.ZKC42V.height || name?.startsWith("ZKC42V") == true ->
-                BoardType.ZKC42V
-            else -> _state.value.board
-        }
-
     override fun onCleared() {
         ble.disconnect()
         super.onCleared()
@@ -962,7 +1159,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        viewModel.handleIntent(intent)
+        if (savedInstanceState == null) viewModel.handleIntent(intent)
         setContent {
             FreeInkApp(viewModel, this)
         }
@@ -980,6 +1177,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
+        viewModel.cancelNfcReader(this)
         viewModel.onHostStop()
         super.onStop()
     }
@@ -994,19 +1192,28 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun FreeInkApp(viewModel: FreeInkViewModel, activity: Activity) {
     val state by viewModel.state.collectAsStateWithLifecycle()
+    val updating = state.firmwareUpdate.phase == FirmwareUpdatePhase.UPDATING
+    DisposableEffect(activity, updating) {
+        if (updating) activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        onDispose {
+            if (updating) activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
     val snackbar = remember { SnackbarHostState() }
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
-    ) { permissions ->
-        if (permissions.values.any { !it }) {
-            viewModel.showStatus("蓝牙权限被拒绝，无法扫描墨水屏")
-        }
+    ) {
+        viewModel.onBluetoothPermissionsResult(
+            requiredPermissions().all { activity.checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED },
+        )
     }
     LaunchedEffect(Unit) {
         val permissions = requiredPermissions()
-            .filter { activity.checkSelfPermission(it) != android.content.pm.PackageManager.PERMISSION_GRANTED }
+            .filter { activity.checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
         if (permissions.isNotEmpty()) {
             permissionLauncher.launch(permissions.toTypedArray())
+        } else {
+            viewModel.onBluetoothPermissionsResult(granted = true)
         }
     }
     LaunchedEffect(state.status) {
@@ -1035,30 +1242,35 @@ private fun FreeInkApp(viewModel: FreeInkViewModel, activity: Activity) {
                     NavigationBarItem(
                         selected = state.screen == AppScreen.HOME,
                         onClick = { viewModel.selectScreen(AppScreen.HOME) },
+                        enabled = !state.firmwareUpdate.active,
                         icon = { Icon(Icons.Default.Home, null) },
                         label = { Text("设备") },
                     )
                     NavigationBarItem(
                         selected = state.screen == AppScreen.IMAGE,
                         onClick = { viewModel.selectScreen(AppScreen.IMAGE) },
+                        enabled = !state.firmwareUpdate.active,
                         icon = { Icon(Icons.Default.Image, null) },
                         label = { Text("相册") },
                     )
                     NavigationBarItem(
                         selected = state.screen == AppScreen.CALENDAR,
                         onClick = { viewModel.selectScreen(AppScreen.CALENDAR) },
+                        enabled = !state.firmwareUpdate.active,
                         icon = { Icon(Icons.Default.CalendarMonth, null) },
                         label = { Text("日历") },
                     )
                     NavigationBarItem(
                         selected = state.screen == AppScreen.TEXT,
                         onClick = { viewModel.selectScreen(AppScreen.TEXT) },
+                        enabled = !state.firmwareUpdate.active,
                         icon = { Icon(Icons.Default.TextFields, null) },
                         label = { Text("便签") },
                     )
                     NavigationBarItem(
                         selected = state.screen == AppScreen.MORE,
                         onClick = { viewModel.selectScreen(AppScreen.MORE) },
+                        enabled = !state.firmwareUpdate.active,
                         icon = { Icon(Icons.Default.MoreHoriz, null) },
                         label = { Text("更多") },
                     )
@@ -1080,6 +1292,14 @@ private fun FreeInkApp(viewModel: FreeInkViewModel, activity: Activity) {
                 }
             }
         }
+        if (state.deviceChoices.isNotEmpty()) {
+            DeviceChoiceDialog(
+                devices = state.deviceChoices,
+                onSelect = viewModel::selectDevice,
+                onNfc = { viewModel.startNfcWake(activity) },
+                onDismiss = viewModel::dismissDeviceChoices,
+            )
+        }
     }
 }
 
@@ -1095,6 +1315,8 @@ private fun requiredPermissions(): List<String> =
 
 @Composable
 private fun HomeScreen(state: UiState, viewModel: FreeInkViewModel, activity: Activity) {
+    val waitingForNfc = state.nfcAction == NfcAction.WAKE
+    val canStartConnection = !state.connectionBusy && state.nfcAction == NfcAction.NONE
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -1115,10 +1337,8 @@ private fun HomeScreen(state: UiState, viewModel: FreeInkViewModel, activity: Ac
                             "已连接 · ${state.ble.address.orEmpty()} · " +
                                 "${info?.width ?: state.board.width}×${info?.height ?: state.board.height}"
                         }
-                        BlePhase.SCANNING -> {
-                            "正在扫描蓝牙广播 · ${state.ble.name ?: state.board.advertisedName}"
-                        }
-                        BlePhase.CONNECTING -> "正在建立 GATT 连接…"
+                        BlePhase.SCANNING -> "正在扫描附近的墨水屏…"
+                        BlePhase.CONNECTING -> "正在建立蓝牙连接…"
                         BlePhase.ERROR -> state.ble.error ?: "连接错误"
                         BlePhase.DISCONNECTED -> "未连接"
                     },
@@ -1126,111 +1346,81 @@ private fun HomeScreen(state: UiState, viewModel: FreeInkViewModel, activity: Ac
             }
         }
 
-        Card(modifier = Modifier.fillMaxWidth()) {
-            Column(
-                Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text("目标板型", style = MaterialTheme.typography.titleMedium)
-                Text(
-                    "${state.board.label} · ${state.board.width}×${state.board.height}",
-                    style = MaterialTheme.typography.bodyMedium,
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    BoardType.entries.forEach { board ->
-                        FilterChip(
-                            selected = state.board == board,
-                            onClick = { viewModel.selectBoard(board) },
-                            label = { Text(board.label) },
-                        )
-                    }
-                }
-            }
-        }
-
         Button(
-            onClick = { viewModel.startNfcWake(activity) },
+            onClick = {
+                if (waitingForNfc) viewModel.cancelNfcReader(activity) else viewModel.startNfcWake(activity)
+            },
+            enabled = canStartConnection || waitingForNfc,
             modifier = Modifier.fillMaxWidth(),
         ) {
             Icon(Icons.Default.Nfc, null)
             Spacer(Modifier.width(8.dp))
-            Text("NFC 贴近唤醒并连接")
+            Text(if (waitingForNfc) "取消 NFC 唤醒" else "NFC 轻贴唤醒并连接")
         }
         Text(
-            "墨水屏平时处于休眠省电状态。请用手机 NFC 贴近唤醒；连接后 2 分钟无操作、离开 App 或断开连接后会自动休眠。",
+            "用手机背面轻贴产品，读到 NFC 后移开手机，等待蓝牙连接。",
             style = MaterialTheme.typography.bodySmall,
         )
         OutlinedButton(
-            onClick = { viewModel.scanBluetooth() },
+            onClick = { viewModel.scanBluetooth(autoConnect = true) },
+            enabled = canStartConnection,
             modifier = Modifier.fillMaxWidth(),
         ) {
             Text("自动扫描并连接")
         }
         OutlinedButton(
-            onClick = { viewModel.scanBluetoothList() },
+            onClick = { viewModel.scanBluetooth(autoConnect = false) },
+            enabled = canStartConnection,
             modifier = Modifier.fillMaxWidth(),
         ) {
-            Text("扫描蓝牙列表")
+            Text("扫描并选择墨水屏")
         }
-        if (state.scanResults.isNotEmpty()) {
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Column(
-                    Modifier.padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    Text("附近蓝牙", style = MaterialTheme.typography.titleMedium)
-                    state.scanResults.take(30).forEach { candidate ->
+        if (state.connectionBusy) {
+            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+        }
+        if (state.ble.phase == BlePhase.CONNECTED || state.connectionBusy) {
+            TextButton(
+                onClick = { viewModel.disconnect() },
+                modifier = Modifier.align(Alignment.End),
+            ) {
+                Text(if (state.ble.phase == BlePhase.CONNECTED) "断开连接" else "取消连接")
+            }
+        }
+        Text(state.status, style = MaterialTheme.typography.bodyMedium)
+    }
+}
+
+@Composable
+private fun DeviceChoiceDialog(
+    devices: List<BleDeviceCandidate>,
+    onSelect: (BleDeviceCandidate) -> Unit,
+    onNfc: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("发现 ${devices.size} 台墨水屏") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("请选择要连接的设备。不确定是哪台？用 NFC 轻贴产品后移开，即可自动连接已写入设备地址的墨水屏。")
+                LazyColumn(Modifier.heightIn(max = 224.dp)) {
+                    items(devices, key = { it.address }) { device ->
                         TextButton(
-                            onClick = { viewModel.connectToDevice(candidate.address) },
+                            onClick = { onSelect(device) },
                             modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Column(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalAlignment = Alignment.Start,
-                            ) {
-                                Text(
-                                    candidate.name + if (candidate.isFreeInk) "  · FreeInk" else "",
-                                    style = MaterialTheme.typography.bodyLarge,
-                                )
-                                Text(
-                                    "${candidate.address}   RSSI ${candidate.rssi} dBm",
-                                    style = MaterialTheme.typography.bodySmall,
-                                )
+                            Column(Modifier.fillMaxWidth()) {
+                                Text(device.name, style = MaterialTheme.typography.bodyLarge)
+                                Text(device.address, style = MaterialTheme.typography.bodySmall)
                             }
                         }
                     }
                 }
             }
-        }
-        if (state.ble.phase == BlePhase.CONNECTED) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                OutlinedButton(
-                    onClick = { viewModel.clear() },
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Icon(Icons.Default.Delete, null)
-                    Spacer(Modifier.width(4.dp))
-                    Text("清屏")
-                }
-                OutlinedButton(
-                    onClick = { viewModel.selectScreen(AppScreen.MORE) },
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Text("更多功能")
-                }
-            }
-            TextButton(
-                onClick = { viewModel.disconnect() },
-                modifier = Modifier.align(Alignment.End),
-            ) {
-                Text("断开连接")
-            }
-        }
-        Text(state.status, style = MaterialTheme.typography.bodyMedium)
-    }
+        },
+        confirmButton = { TextButton(onClick = onNfc) { Text("使用 NFC") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+    )
 }
 
 @Composable

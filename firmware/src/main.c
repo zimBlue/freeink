@@ -29,6 +29,15 @@ static void epd_power_idle(void)
 }
 
 #ifdef PM_SLEEP_ENABLE
+#if NFC_WAKE_ENABLE
+static pm_status_t pm_nfc_sleep_check(void)
+{
+    /* An asserted FD pin cannot serve as a fresh wakeup. Wait in idle,
+       where the GPIO release edge and BLE interrupts can wake the CPU. */
+    return board_nfc_field_active() ? PM_STATUS_IDLE : PM_STATUS_DEEP_SLEEP;
+}
+#endif
+
 __RAM_CODES("APP")
 static void pm_sleep_notify_handler(pm_sleep_state_t sleep_state, pm_status_t power_status)
 {
@@ -40,17 +49,15 @@ static void pm_sleep_notify_handler(pm_sleep_state_t sleep_state, pm_status_t po
         board_epd_power_sleep();
 #endif
 #if NFC_WAKE_ENABLE
-        /* Ultra-deep sleep wakes via PMU hardware power-on reset on GPIO2,
-           not via Cortex-M4 NVIC. Clear the PMU latch and disable/clear every
-           NVIC & SysTick interrupt so nothing can abort WFI into cpu_reset(). */
-        board_nfc_clear_latch();
+        /* Mask other interrupts before arming the PMU's low-level wakeup.
+           Only GPIO wakes the board from ultra-deep sleep. */
         SysTick->CTRL = 0;
         SCB->ICSR = SCB_ICSR_PENDSTCLR_Msk;
         NVIC->ICER[0] = 0xFFFFFFFFu;
         NVIC->ICER[1] = 0xFFFFFFFFu;
         NVIC->ICPR[0] = 0xFFFFFFFFu;
         NVIC->ICPR[1] = 0xFFFFFFFFu;
-        NVIC_EnableIRQ(PIN_WAKEUP_IRQn);
+        board_nfc_arm_wakeup();
 #endif
     }
 }
@@ -92,6 +99,7 @@ int main(void)
 #ifdef PM_SLEEP_ENABLE
     pm_sleep_notify_user_callback_register(pm_sleep_notify_handler);
 #if NFC_WAKE_ENABLE
+    pm_sleep_checker_callback_register(PM_CHECKER_PRIORITY_HIGHEST, pm_nfc_sleep_check);
     pm_sleep_ultra_sleep_mode_enable(true);
 #endif
     pm_sleep_enable(true);

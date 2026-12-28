@@ -14,7 +14,7 @@ Android 客户端位于 `android/`，采用 Kotlin、Jetpack Compose Material 3 
 | 图像功能 | 相册发图、实时三色预览、测试卡、清屏 |
 | 卡片功能 | 日历、文字便签、状态牌图片 |
 | 图像传输 | 带响应 DATA 分块写入、CRC32 校验、DONE 通知 |
-| 固件接入 | 更多页预留固件更新入口，尚需实现 FW_INFO 模式识别、BLE OTA 和高速图片传输 |
+| 固件更新 | 从更多页选择本地 `*_app.bin`，支持逐块确认和高速 BLE OTA |
 
 构建调试 APK。
 
@@ -33,7 +33,8 @@ cd android
 |---|---|
 | `MainActivity.kt` | Activity、ViewModel、设备页、图片、日历和文字界面 |
 | `ble/FreeInkProtocol.kt` | GATT UUID、命令帧、状态码、CRC32 |
-| `ble/FreeInkBleManager.kt` | 扫描、连接、串行 GATT 操作、图片上传和通知 |
+| `ble/FreeInkBleManager.kt` | 扫描、连接、串行 GATT 操作、图片上传和固件更新重连 |
+| `ble/FirmwareUpdate.kt` | OTA 镜像检查和固件分块传输 |
 | `nfc/NfcTagContract.kt` | NFC URI、AAR 和 NDEF 编解码 |
 | `nfc/NfcManager.kt` | NFC ReaderMode、唤醒及标签写入 |
 | `image/BwrQuantizer.kt` | 三色量化、抖动、双平面打包和方向补偿 |
@@ -45,11 +46,11 @@ cd android
 | `cards/StatusCardRenderer.kt` | 内置状态牌卡片 |
 | `cards/StatusImageCatalog.kt` | 状态牌图片目录 |
 | `data/TagStore.kt` | 设备备注及偏好存储 |
-| `ui/MoreScreen.kt` | 状态牌选择、预览、上传及 NFC 标签写入入口 |
+| `ui/MoreScreen.kt` | 清空屏幕、状态牌、固件更新和 NFC 标签写入 |
 
 ## 3. NFC 唤醒与连接
 
-固件默认在 `ULTRA_DEEP_SLEEP` 中关闭 BLE。手机靠近 NFC 时，GPIO2 低电平触发唤醒，设备经过 5 秒启动缓冲后广播 30 秒。正常 App 模式断开 BLE 后立即回到超深睡。设备处于 Boot 恢复模式时持续广播。
+固件默认在 `ULTRA_DEEP_SLEEP` 中关闭 BLE。手机轻贴产品时，GPIO2 低电平触发唤醒，设备经过 5 秒启动缓冲后广播 30 秒。断开 BLE 后，固件在 GPIO2 释放时回到超深睡。设备处于 Boot 恢复模式时持续广播。
 
 连接设备后，通过 App「更多 → 写入一碰启动 NFC 标签」写入本板的实际 BLE 地址和名称。NDEF 包含以下两条记录。
 
@@ -63,7 +64,9 @@ com.freeink.app
 
 固件默认 `NFC_AUTO_WRITE_NDEF=0`，GPIO0/1 保留给 SWD。也可使用 `host/nfc_ndef.py` 生成标签内容，由 NFC 工具写入。
 
-`AndroidManifest.xml` 需包含 BLE、NFC 和网络权限，并为 `.MainActivity` 声明 `singleTop` 和 `freeink://tag` 的 `NDEF_DISCOVERED` Intent Filter。`onCreate` 与 `onNewIntent` 均处理 NFC Intent。应用内的 NFC 唤醒和标签写入使用 ReaderMode。
+`.MainActivity` 使用 `singleTask`，通过 `onCreate` 和 `onNewIntent` 处理 `freeink://tag`。应用内的 NFC 唤醒和标签写入使用 ReaderMode。唤醒时读到标签后移开手机，标签写有真实蓝牙地址时，App 会按地址连接对应设备。
+
+蓝牙扫描仅列出 FreeInk 墨水屏。自动扫描发现一台时连接，发现多台时显示名称和地址供选择。用户也可在设备选择窗口改用 NFC 轻贴目标设备。
 
 设备使用 BLE Static Random Address。客户端以 `SCAN_MODE_LOW_LATENCY` 扫描并使用 `ScanResult.device` 建立 GATT 连接，给 NFC 唤醒扫描保留约 10 秒。
 
@@ -75,14 +78,14 @@ GATT 和命令帧定义见 [protocol.md](protocol.md)，固件下载清单及升
 
 通过串行 GATT 队列依次完成 MTU 请求、服务发现、CMD 通知订阅和设备查询。普通发送过程使用 `Mutex` 或等效机制维持操作顺序，并按照 opcode、seq 匹配命令响应。
 
-当前客户端需要接入 `FW_INFO (0x10)`，确认设备属于 App 或 Boot 模式后再启用对应界面。
+设备连接后使用图片 `INFO (0x01)` 查询面板尺寸。固件更新时使用 `FW_INFO (0x10)` 查询板型、更新协议和运行模式。
 
 | FW_INFO mode | 功能 |
 |---|---|
 | `0` | App 模式，允许图片、测试卡、清屏及固件更新 |
-| `1` | Boot 恢复模式，允许固件更新及可启动 App 的恢复 |
+| `1` | Boot 恢复模式，允许固件更新 |
 
-Boot 的图片 INFO 返回有效尺寸及 `maxChunk=0`。图片 BEGIN 返回 `STATE (0x05)`，客户端应显示恢复固件入口。如果固件不支持 FW_INFO 且 INFO 返回非零 maxChunk，可以继续使用兼容图片协议。
+Boot 的图片 INFO 返回有效尺寸及 `maxChunk=0`，App 据此显示恢复模式并停用清屏和传图。使用非零 maxChunk 的旧设备可继续传图。
 
 ### 图片传输
 
@@ -92,7 +95,7 @@ Boot 的图片 INFO 返回有效尺寸及 `maxChunk=0`。图片 BEGIN 返回 `ST
 
 ### 固件更新
 
-客户端通过 `FW_INFO` 的 boardId 选择 `latest.json` 中的 App 文件，检查长度、SHA-256 和 CRC32，在升级过程保持连接及任务状态。
+用户在「更多 → 固件更新」选择对应板型的本地 `*_app.bin`。App 检查镜像布局、板型和大小，并计算传输使用的 CRC32。更新期间暂停 App 的空闲和后台自动断开。
 
 发送 ENTER_BOOT 后等待断开，重新扫描同一个 BLE 地址并查询 FW_INFO。Boot 支持高速 OTA 时使用 DFU_BEGIN_FAST、DATA 无响应写入和 DFU_FLUSH，以每个窗口的实际 Flash 确认 offset 推进。否则使用 DFU_BEGIN 和 DFU_DATA。
 
@@ -113,5 +116,5 @@ ZKC21V 的用户预览使用正常方向的 250×122 横图。生成发送字节
 
 - 普通连接在 App 退到后台约 3 秒或前台空闲 2 分钟后自动断开，允许设备休眠。
 - 图片传输、屏幕刷新和固件更新期间保持 BLE 连接，等待最终完成通知或重启后的状态查询。
-- 在 Android 真机上验证权限、NFC 标签写入、桌面一碰启动、手动扫描、两种板型的图像方向、取消上传、清屏、卡片发送及休眠后重新唤醒。
+- 在 Android 真机上验证权限、NFC 标签写入、桌面一碰启动、多台设备选择、NFC 按地址连接、两种板型的图像方向、取消上传、清空屏幕、卡片发送及休眠后重新唤醒。
 - 固件更新功能验收包含模式识别、板型选择、完整文件校验、升级过程中断恢复、最终版本和启动确认。

@@ -11,22 +11,24 @@ import android.bluetooth.BluetoothGattService
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
 import android.bluetooth.BluetoothStatusCodes
+import android.bluetooth.le.ScanCallback
+import android.bluetooth.le.ScanResult
+import android.bluetooth.le.ScanSettings
 import android.content.Context
 import android.os.Build
-import android.util.Log
+import android.os.Handler
+import android.os.Looper
+import android.os.ParcelUuid
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.ArrayDeque
 import java.util.UUID
@@ -45,7 +47,9 @@ data class BleState(
     val address: String? = null,
     val info: FreeInkProtocol.DeviceInfo? = null,
     val error: String? = null,
-)
+) {
+    val inBootloader: Boolean get() = info?.maxChunk == 0
+}
 
 data class UploadProgress(
     val sent: Int = 0,
@@ -58,18 +62,22 @@ data class BleDeviceCandidate(
     val address: String,
     val name: String,
     val rssi: Int,
-    val isFreeInk: Boolean,
 )
 
 class FreeInkBleManager(context: Context) {
+    private data class DiscoveredDevice(
+        val device: BluetoothDevice,
+        val candidate: BleDeviceCandidate,
+    )
+
     private val appContext = context.applicationContext
     private val bluetoothManager =
         appContext.getSystemService(BluetoothManager::class.java)
     private val adapter: BluetoothAdapter?
         get() = bluetoothManager?.adapter
     private val operationMutex = Mutex()
-    private val notifications = Channel<ByteArray>(Channel.UNLIMITED)
-    private val pendingNotifications = ArrayDeque<ByteArray>()
+    private var notifications = Channel<ByteArray>(Channel.UNLIMITED)
+    private val pendingEvents = ArrayDeque<FreeInkProtocol.Reply>()
 
     private val _state = MutableStateFlow(BleState())
     val state: StateFlow<BleState> = _state.asStateFlow()
@@ -77,20 +85,15 @@ class FreeInkBleManager(context: Context) {
     private val _uploadProgress = MutableStateFlow(UploadProgress())
     val uploadProgress: StateFlow<UploadProgress> = _uploadProgress.asStateFlow()
 
-    private val _scanResults = MutableStateFlow<List<BleDeviceCandidate>>(emptyList())
-    val scanResults: StateFlow<List<BleDeviceCandidate>> = _scanResults.asStateFlow()
+    private var discoveredDevices: Map<String, DiscoveredDevice> = emptyMap()
 
-    private val discoveredDevices = mutableMapOf<String, BluetoothDevice>()
-    private val discoveredCandidates = mutableMapOf<String, BleDeviceCandidate>()
-
+    private val gattHandler = Handler(Looper.getMainLooper())
     private var gatt: BluetoothGatt? = null
     private var commandCharacteristic: BluetoothGattCharacteristic? = null
     private var dataCharacteristic: BluetoothGattCharacteristic? = null
     private var connectionReady: CompletableDeferred<Unit>? = null
-    private var descriptorWrite: CompletableDeferred<Unit>? = null
     private var characteristicWrite: CompletableDeferred<Unit>? = null
     private var sequence = 0
-    private var scanCallback: android.bluetooth.le.ScanCallback? = null
 
     private val callback = object : BluetoothGattCallback() {
         @SuppressLint("MissingPermission")
@@ -99,50 +102,31 @@ class FreeInkBleManager(context: Context) {
             status: Int,
             newState: Int,
         ) {
+            if (currentGatt !== gatt) return
             if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
-                gatt = currentGatt
-                _state.value = _state.value.copy(
-                    phase = BlePhase.CONNECTING,
-                    name = currentGatt.device.name ?: currentGatt.device.address,
-                    address = currentGatt.device.address,
-                    error = null,
-                )
                 if (!currentGatt.requestMtu(247)) {
                     currentGatt.discoverServices()
                 }
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 currentGatt.close()
-                if (connectionReady?.isCompleted == false) {
-                    connectionReady?.completeExceptionally(
-                        IllegalStateException("BLE 连接失败，status=$status"),
-                    )
+                val error = BleTransportException("蓝牙已断开（status=$status）")
+                val state = if (status == BluetoothGatt.GATT_SUCCESS) {
+                    BleState()
+                } else {
+                    BleState(phase = BlePhase.ERROR, error = error.message)
                 }
-                connectionReady = null
-                commandCharacteristic = null
-                dataCharacteristic = null
-                gatt = null
-                _state.value = BleState(
-                    phase = if (status == BluetoothGatt.GATT_SUCCESS) {
-                        BlePhase.DISCONNECTED
-                    } else {
-                        BlePhase.ERROR
-                    },
-                    error = if (status == BluetoothGatt.GATT_SUCCESS) {
-                        null
-                    } else {
-                        "BLE 已断开，status=$status"
-                    },
-                )
+                resetSession(state, error)
             }
         }
 
         @SuppressLint("MissingPermission")
         override fun onMtuChanged(currentGatt: BluetoothGatt, mtu: Int, status: Int) {
-            currentGatt.discoverServices()
+            if (currentGatt === gatt) currentGatt.discoverServices()
         }
 
         @SuppressLint("MissingPermission")
         override fun onServicesDiscovered(currentGatt: BluetoothGatt, status: Int) {
+            if (currentGatt !== gatt) return
             if (status != BluetoothGatt.GATT_SUCCESS) {
                 connectionReady?.completeExceptionally(
                     IllegalStateException("GATT 服务发现失败，status=$status"),
@@ -171,7 +155,6 @@ class FreeInkBleManager(context: Context) {
                 connectionReady?.complete(Unit)
                 return
             }
-            descriptorWrite = CompletableDeferred()
             writeDescriptor(currentGatt, cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
         }
 
@@ -180,13 +163,11 @@ class FreeInkBleManager(context: Context) {
             descriptor: BluetoothGattDescriptor,
             status: Int,
         ) {
-            if (descriptor.uuid == CCCD_UUID) {
+            if (currentGatt === gatt && descriptor.uuid == CCCD_UUID) {
                 if (status == BluetoothGatt.GATT_SUCCESS) {
-                    descriptorWrite?.complete(Unit)
                     connectionReady?.complete(Unit)
                 } else {
                     val error = IllegalStateException("CMD 通知启用失败，status=$status")
-                    descriptorWrite?.completeExceptionally(error)
                     connectionReady?.completeExceptionally(error)
                 }
             }
@@ -197,6 +178,7 @@ class FreeInkBleManager(context: Context) {
             characteristic: BluetoothGattCharacteristic,
             status: Int,
         ) {
+            if (currentGatt !== gatt) return
             if (characteristic.uuid == dataCharacteristic?.uuid ||
                 characteristic.uuid == commandCharacteristic?.uuid
             ) {
@@ -204,7 +186,7 @@ class FreeInkBleManager(context: Context) {
                     characteristicWrite?.complete(Unit)
                 } else {
                     characteristicWrite?.completeExceptionally(
-                        IllegalStateException("GATT 写入失败，status=$status"),
+                        BleTransportException("蓝牙写入失败（status=$status）"),
                     )
                 }
             }
@@ -215,7 +197,7 @@ class FreeInkBleManager(context: Context) {
             currentGatt: BluetoothGatt,
             characteristic: BluetoothGattCharacteristic,
         ) {
-            notifications.trySend(characteristic.value.copyOf())
+            if (currentGatt === gatt) notifications.trySend(characteristic.value.copyOf())
         }
 
         override fun onCharacteristicChanged(
@@ -223,241 +205,104 @@ class FreeInkBleManager(context: Context) {
             characteristic: BluetoothGattCharacteristic,
             value: ByteArray,
         ) {
-            notifications.trySend(value.copyOf())
+            if (currentGatt === gatt) notifications.trySend(value.copyOf())
         }
     }
 
     @SuppressLint("MissingPermission")
-    suspend fun scanAndAutoConnect(
+    suspend fun discover(
         targetAddress: String? = null,
-        targetName: String? = null,
-        timeoutMs: Long = 10_000,
-    ) {
+        timeoutMs: Long = 8_000,
+    ): List<BleDeviceCandidate> {
         val bleAdapter = adapter ?: error("当前设备没有蓝牙")
         check(bleAdapter.isEnabled) { "请先打开蓝牙" }
         val scanner = bleAdapter.bluetoothLeScanner ?: error("蓝牙扫描器不可用")
-        stopScan()
-        disconnect()
-
-        _state.value = BleState(
-            phase = BlePhase.SCANNING,
-            name = targetName ?: "FreeInk 广播",
-        )
-        Log.d("FreeInkBle", "scanAndAutoConnect start targetAddress=$targetAddress targetName=$targetName")
-        drainNotifications()
-        val found = CompletableDeferred<Pair<BluetoothDevice, String>>()
-        val fallbackFound = CompletableDeferred<Pair<BluetoothDevice, String>>()
-        var loggedFreeInk = false
-        val callback = object : android.bluetooth.le.ScanCallback() {
-            override fun onScanResult(callbackType: Int, result: android.bluetooth.le.ScanResult) {
+        discoveredDevices = emptyMap()
+        if (_state.value.phase != BlePhase.CONNECTED) {
+            _state.value = BleState(phase = BlePhase.SCANNING)
+        }
+        val devices = mutableMapOf<String, DiscoveredDevice>()
+        val scanFinished = CompletableDeferred<Unit>()
+        val scanCallback = object : ScanCallback() {
+            override fun onScanResult(callbackType: Int, result: ScanResult) {
+                if (!result.isConnectable) return
                 val device = result.device
+                val address = device.address
+                if (targetAddress != null && address != targetAddress) return
+
+                val previous = devices[address]?.candidate
                 val advertisedName = result.scanRecord?.deviceName ?: device.name.orEmpty()
-                val hasFreeInkService = result.scanRecord?.serviceUuids?.any { parcelUuid ->
-                    parcelUuid.uuid == FreeInkProtocol.serviceUuid ||
-                        parcelUuid.uuid == FreeInkProtocol.oldServiceUuid
+                val model = FREEINK_MODELS.firstOrNull { advertisedName.startsWith(it, ignoreCase = true) }
+                val hasFreeInkService = result.scanRecord?.serviceUuids?.any {
+                    it == SERVICE_UUID || it == OLD_SERVICE_UUID
                 } == true
-                val addressMatches = targetAddress != null &&
-                    device.address.equals(targetAddress, ignoreCase = true)
-                val nameMatches = targetName != null &&
-                    advertisedName.contains(targetName, ignoreCase = true)
-                val freeInkName = advertisedName.startsWith("ZKC21V") ||
-                    advertisedName.startsWith("ZKC42V")
-                val freeInkCandidate = hasFreeInkService || freeInkName
-                val displayName = advertisedName.ifBlank { device.address }
-                if (!loggedFreeInk && freeInkCandidate) {
-                    loggedFreeInk = true
-                    Log.d(
-                        "FreeInkBle",
-                        "onScanResult addr=${device.address} name=$advertisedName svc=$hasFreeInkService " +
-                            "addrMatch=$addressMatches nameMatch=$nameMatches candidate=$freeInkCandidate",
-                    )
+                if (previous == null && model == null && !hasFreeInkService) return
+
+                // A later shortened advertisement should not replace the complete scan response name.
+                val name = when {
+                    advertisedName.isBlank() -> previous?.name ?: "FreeInk 墨水屏"
+                    model != null && advertisedName.equals(model, ignoreCase = true) ->
+                        previous?.name?.takeIf { it.startsWith("$model-", ignoreCase = true) }
+                            ?: "$model-${address.takeLast(5).replace(":", "")}"
+                    else -> advertisedName
                 }
-                discoveredDevices[device.address] = device
-                discoveredCandidates[device.address] = BleDeviceCandidate(
-                    address = device.address,
-                    name = displayName,
-                    rssi = result.rssi,
-                    isFreeInk = freeInkCandidate,
+                devices[address] = DiscoveredDevice(
+                    device,
+                    BleDeviceCandidate(address, name, result.rssi),
                 )
-                _scanResults.value = discoveredCandidates.values
-                    .sortedWith(
-                        compareByDescending<BleDeviceCandidate> { it.isFreeInk }
-                            .thenByDescending { it.rssi },
-                    )
-                    .take(80)
-                if (targetAddress == null) {
-                    if ((targetName != null && (nameMatches || hasFreeInkService)) ||
-                        (targetName == null && freeInkCandidate)
-                    ) {
-                        _state.value = _state.value.copy(name = displayName, address = device.address)
-                        if (!found.isCompleted) {
-                            found.complete(device to displayName)
-                        }
-                    }
-                } else if (addressMatches) {
-                    _state.value = _state.value.copy(name = displayName, address = device.address)
-                    if (!found.isCompleted) {
-                        found.complete(device to displayName)
-                    }
-                    // The waiting coroutine may already have passed the 1.5s
-                    // exact-match preference window and be waiting on the
-                    // fallback deferred; complete it too so an exact match
-                    // arriving later still wakes the scan immediately.
-                    if (!fallbackFound.isCompleted) {
-                        fallbackFound.complete(device to displayName)
-                    }
-                } else if (freeInkCandidate &&
-                    (targetName == null || nameMatches || hasFreeInkService)
-                ) {
-                    // A tag written with a placeholder address must not block
-                    // reconnecting to the board's real random BLE address.
-                    if (!fallbackFound.isCompleted) {
-                        _state.value = _state.value.copy(name = displayName, address = device.address)
-                        fallbackFound.complete(device to displayName)
-                    }
-                }
+                if (targetAddress != null) scanFinished.complete(Unit)
             }
 
             override fun onScanFailed(errorCode: Int) {
-                val error = IllegalStateException("BLE 扫描失败，error=$errorCode")
-                if (!found.isCompleted) found.completeExceptionally(error)
-                if (!fallbackFound.isCompleted) fallbackFound.completeExceptionally(error)
-            }
-        }
-        scanCallback = callback
-        val settings = android.bluetooth.le.ScanSettings.Builder()
-            .setScanMode(android.bluetooth.le.ScanSettings.SCAN_MODE_LOW_LATENCY)
-            .build()
-        scanner.startScan(
-            null,
-            settings,
-            callback,
-        )
-        try {
-            val winner = withTimeout(timeoutMs) {
-                if (targetAddress == null) {
-                    found.await()
-                } else {
-                    // Prefer an exact address match for 1.5s, then fall back
-                    // to any matching FreeInk advertisement (e.g. after a tag
-                    // was written with a placeholder address). Do NOT wrap
-                    // this in coroutineScope + async + select: the unselected
-                    // async child would keep coroutineScope waiting until the
-                    // outer timeout even after a device was already found.
-                    withTimeoutOrNull(1500) { found.await() } ?: fallbackFound.await()
-                }
-            }
-            stopScan()
-            Log.d("FreeInkBle", "scanAndAutoConnect winner=${winner.second} ${winner.first.address}")
-            connect(winner.first, winner.second)
-        } catch (exc: TimeoutCancellationException) {
-            Log.e("FreeInkBle", "scanAndAutoConnect timeout targetAddress=$targetAddress targetName=$targetName")
-            stopScan()
-            _state.value = BleState(
-                phase = BlePhase.ERROR,
-                error = "10 秒内没有发现目标墨水屏",
-            )
-            throw IllegalStateException("未发现目标墨水屏（可能在休眠，请先用 NFC 贴近唤醒）", exc)
-        } finally {
-            stopScan()
-        }
-    }
-
-    @SuppressLint("MissingPermission")
-    suspend fun discover(durationMs: Long = 8000) {
-        val bleAdapter = adapter ?: error("当前设备没有蓝牙")
-        check(bleAdapter.isEnabled) { "请先打开蓝牙" }
-        val scanner = bleAdapter.bluetoothLeScanner ?: error("蓝牙扫描器不可用")
-        stopScan()
-        discoveredDevices.clear()
-        discoveredCandidates.clear()
-        _scanResults.value = emptyList()
-        val wasConnected = _state.value.phase == BlePhase.CONNECTED
-        if (!wasConnected) {
-            _state.value = BleState(phase = BlePhase.SCANNING, name = "蓝牙列表")
-        }
-        val callback = object : android.bluetooth.le.ScanCallback() {
-            override fun onScanResult(callbackType: Int, result: android.bluetooth.le.ScanResult) {
-                val device = result.device
-                val advertisedName = result.scanRecord?.deviceName ?: device.name.orEmpty()
-                val hasFreeInkService = result.scanRecord?.serviceUuids?.any { parcelUuid ->
-                    parcelUuid.uuid == FreeInkProtocol.serviceUuid ||
-                        parcelUuid.uuid == FreeInkProtocol.oldServiceUuid
-                } == true
-                val freeInkName = advertisedName.startsWith("ZKC21V") ||
-                    advertisedName.startsWith("ZKC42V")
-                val displayName = advertisedName.ifBlank { device.address }
-                discoveredDevices[device.address] = device
-                discoveredCandidates[device.address] = BleDeviceCandidate(
-                    address = device.address,
-                    name = displayName,
-                    rssi = result.rssi,
-                    isFreeInk = hasFreeInkService || freeInkName,
+                scanFinished.completeExceptionally(
+                    IllegalStateException("蓝牙扫描失败，error=$errorCode"),
                 )
-                _scanResults.value = discoveredCandidates.values
-                    .sortedWith(
-                        compareByDescending<BleDeviceCandidate> { it.isFreeInk }
-                            .thenByDescending { it.rssi },
-                    )
-                    .take(80)
             }
         }
-        scanCallback = callback
-        val settings = android.bluetooth.le.ScanSettings.Builder()
-            .setScanMode(android.bluetooth.le.ScanSettings.SCAN_MODE_LOW_LATENCY)
+        val settings = ScanSettings.Builder()
+            .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
             .build()
-        scanner.startScan(null, settings, callback)
         try {
-            delay(durationMs)
+            scanner.startScan(null, settings, scanCallback)
+            // Only a specific NFC address can end the scan early. Other scans
+            // need the full window to include boards still starting up.
+            withTimeoutOrNull(timeoutMs) { scanFinished.await() }
+            discoveredDevices = devices.toMap()
+            return discoveredDevices.values.map { it.candidate }
+                .sortedWith(compareByDescending<BleDeviceCandidate> { it.rssi }.thenBy { it.address })
         } finally {
-            stopScan()
-            if (!wasConnected && _state.value.phase == BlePhase.SCANNING) {
+            runCatching { scanner.stopScan(scanCallback) }
+            if (_state.value.phase == BlePhase.SCANNING) {
                 _state.value = BleState(phase = BlePhase.DISCONNECTED)
             }
         }
     }
 
     suspend fun connectToDiscovered(address: String) {
-        val device = discoveredDevices[address.uppercase()]
-            ?: discoveredDevices.entries.firstOrNull { it.key.equals(address, ignoreCase = true) }?.value
-            ?: error("请先扫描并选择附近设备")
-        val candidate = discoveredCandidates.values.firstOrNull {
-            it.address.equals(address, ignoreCase = true)
-        }
-        connect(device, candidate?.name)
+        val discovered = discoveredDevices[address] ?: error("请先扫描并选择附近墨水屏")
+        if (_state.value.phase == BlePhase.CONNECTED && _state.value.address == address) return
+        connect(discovered.device, discovered.candidate.name)
     }
 
     @SuppressLint("MissingPermission")
-    private fun stopScan() {
-        val scanner = adapter?.bluetoothLeScanner
-        val callback = scanCallback
-        if (scanner != null && callback != null) {
-            scanner.stopScan(callback)
-        }
-        scanCallback = null
-    }
-
-    private fun drainNotifications() {
-        while (notifications.tryReceive().isSuccess) {
-            // Discard notifications from a previous GATT session.
-        }
-        pendingNotifications.clear()
-    }
-
-    @SuppressLint("MissingPermission")
-    private suspend fun connect(device: BluetoothDevice, advertisedName: String? = null) {
+    private suspend fun connect(device: BluetoothDevice, name: String) {
+        disconnect()
+        notifications = Channel(Channel.UNLIMITED)
         _state.value = BleState(
             phase = BlePhase.CONNECTING,
-            name = advertisedName?.ifBlank { null } ?: device.name ?: device.address,
+            name = name,
             address = device.address,
         )
         val ready = CompletableDeferred<Unit>()
         connectionReady = ready
-        withContext(Dispatchers.Main.immediate) {
-            gatt = device.connectGatt(appContext, false, callback, BluetoothDevice.TRANSPORT_LE)
-        }
         try {
-            withTimeout(15_000) { ready.await() }
+            gatt = device.connectGatt(
+                appContext, false, callback, BluetoothDevice.TRANSPORT_LE,
+                BluetoothDevice.PHY_LE_1M_MASK, gattHandler,
+            ) ?: throw BleTransportException("无法建立蓝牙连接")
+            withTimeoutOrNull(15_000) { ready.await() }
+                ?: throw BleTransportException("蓝牙连接超时，请用 NFC 轻贴产品后移开，再试一次。")
+            if (gatt?.device != device) throw BleTransportException("墨水屏已断开，请重新连接")
             _state.value = _state.value.copy(phase = BlePhase.CONNECTED)
         } catch (exc: Exception) {
             disconnect()
@@ -465,7 +310,9 @@ class FreeInkBleManager(context: Context) {
         }
     }
 
-    suspend fun info(): FreeInkProtocol.DeviceInfo = operationMutex.withLock {
+    suspend fun info(): FreeInkProtocol.DeviceInfo = operationMutex.withLock { infoLocked() }
+
+    private suspend fun infoLocked(): FreeInkProtocol.DeviceInfo {
         val reply = commandLocked(FreeInkProtocol.CMD_INFO)
         check(reply.payload.size >= 8) { "INFO 响应长度不足" }
         val info = FreeInkProtocol.DeviceInfo(
@@ -476,7 +323,113 @@ class FreeInkBleManager(context: Context) {
             maxChunk = FreeInkProtocol.readU16(reply.payload, 6),
         )
         _state.value = _state.value.copy(info = info)
-        info
+        return info
+    }
+
+    suspend fun firmwareInfo(address: String): FirmwareDeviceInfo = operationMutex.withLock {
+        checkConnectedTo(address)
+        firmwareInfoLocked()
+    }
+
+    @SuppressLint("MissingPermission")
+    suspend fun updateFirmware(
+        address: String,
+        image: FirmwareImage,
+        onStatus: (String) -> Unit,
+        onProgress: (Int) -> Unit,
+    ): FirmwareDeviceInfo = operationMutex.withLock {
+        checkConnectedTo(address)
+        val current = firmwareInfoLocked()
+        image.checkFor(current)
+        try {
+            val boot = if (current.inBootloader) {
+                current
+            } else {
+                onStatus("正在重启到固件更新模式…")
+                requestRebootLocked(FirmwareProtocol.ENTER_BOOT, 10_000)
+                reconnectFirmwareLocked(address, inBootloader = true)
+            }
+            onStatus("正在写入固件…")
+            val data = dataCharacteristic
+            val writeData: (suspend (ByteArray) -> Unit)? = if (data != null &&
+                (data.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0
+            ) {
+                { packet -> writeCharacteristic(data, packet, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE) }
+            } else {
+                null
+            }
+            FirmwareTransfer(
+                request = { opcode, payload -> exchangeLocked(opcode, payload) },
+                writeData = writeData,
+            ).write(image, boot, onProgress)
+
+            onStatus("正在校验固件并等待设备重启…")
+            requestRebootLocked(FirmwareProtocol.END, 30_000)
+            val running = reconnectFirmwareLocked(address, inBootloader = false)
+            // All blocks were acknowledged before END. A confirmed App boot also
+            // verifies a same-version update if the END acknowledgement was lost.
+            check(running.boardId == image.boardId && running.versionCode == image.versionCode &&
+                running.imageConfirmed
+            ) { "设备已重连，但未确认新固件启动。请重新连接并查询固件版本。" }
+            running
+        } catch (error: Exception) {
+            runCatching { disconnect() }
+            throw error
+        }
+    }
+
+    private fun checkConnectedTo(address: String) {
+        val connected = _state.value
+        check(connected.phase == BlePhase.CONNECTED && connected.address == address) {
+            "目标墨水屏已断开，请重新连接"
+        }
+    }
+
+    private suspend fun firmwareInfoLocked(): FirmwareDeviceInfo {
+        val reply = exchangeLocked(FirmwareProtocol.INFO)
+        check(reply.status != 0x01 && reply.status != FirmwareProtocol.STATUS_STATE) {
+            "当前固件不支持蓝牙更新，需要先安装支持 OTA 的 FreeInk 固件。"
+        }
+        return FirmwareDeviceInfo.parse(reply.requireOk().payload)
+    }
+
+    private suspend fun requestRebootLocked(opcode: Int, timeoutMs: Long) {
+        try {
+            exchangeLocked(opcode, timeoutMs = timeoutMs).requireOk()
+        } catch (_: BleTransportException) {
+            // Reboot can interrupt the final BLE write or its notification.
+            // The next connection must prove that the expected mode was reached.
+        }
+    }
+
+    private suspend fun reconnectFirmwareLocked(address: String, inBootloader: Boolean): FirmwareDeviceInfo {
+        withTimeoutOrNull(12_000) { state.first { it.phase != BlePhase.CONNECTED } }
+        disconnect()
+        // Scan a fresh BluetoothDevice for this static random address after each reboot.
+        val info = withTimeoutOrNull(40_000) {
+            repeat(2) {
+                if (discover(address, timeoutMs = 14_000).isNotEmpty()) {
+                    try {
+                        connectToDiscovered(address)
+                        return@withTimeoutOrNull firmwareInfoLocked()
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (_: BleTransportException) {
+                        disconnect()
+                        delay(500)
+                    }
+                }
+            }
+            null
+        } ?: error("重启后未找到该墨水屏。请从设备页重新连接。")
+        check(info.inBootloader == inBootloader) {
+            if (inBootloader) {
+                "设备未进入固件更新模式，请重新连接后重试。"
+            } else {
+                "设备仍处于固件恢复模式，请重新连接并再次更新。"
+            }
+        }
+        return info
     }
 
     suspend fun clear() {
@@ -497,17 +450,7 @@ class FreeInkBleManager(context: Context) {
         onProgress: (UploadProgress) -> Unit = {},
     ) {
         operationMutex.withLock {
-            val info = _state.value.info ?: run {
-                val response = commandLocked(FreeInkProtocol.CMD_INFO)
-                check(response.payload.size >= 8) { "INFO 响应长度不足" }
-                FreeInkProtocol.DeviceInfo(
-                    response.payload[0].toInt() and 0xFF,
-                    FreeInkProtocol.readU16(response.payload, 1),
-                    FreeInkProtocol.readU16(response.payload, 3),
-                    response.payload[5].toInt() and 0xFF,
-                    FreeInkProtocol.readU16(response.payload, 6),
-                ).also { _state.value = _state.value.copy(info = it) }
-            }
+            val info = _state.value.info ?: infoLocked()
             val expected = 2 * ((info.width + 7) / 8) * info.height
             check(info.format == 2) { "设备返回了不支持的图像格式 ${info.format}" }
             check(payload.size == expected) {
@@ -558,35 +501,55 @@ class FreeInkBleManager(context: Context) {
 
     @SuppressLint("MissingPermission")
     fun disconnect() {
-        stopScan()
         val current = gatt
+        try {
+            if (current != null) {
+                try {
+                    current.disconnect()
+                } finally {
+                    current.close()
+                }
+            }
+        } finally {
+            resetSession(BleState(), BleTransportException("蓝牙已断开"))
+        }
+    }
+
+    private fun resetSession(state: BleState, error: BleTransportException) {
+        val ready = connectionReady
+        val write = characteristicWrite
+        val incoming = notifications
         gatt = null
         commandCharacteristic = null
         dataCharacteristic = null
         connectionReady = null
-        if (current != null) {
-            current.disconnect()
-        }
-        _state.value = BleState()
+        characteristicWrite = null
+        pendingEvents.clear()
+        _state.value = state
         _uploadProgress.value = UploadProgress()
+        incoming.close(error)
+        ready?.completeExceptionally(error)
+        write?.completeExceptionally(error)
     }
 
-    @SuppressLint("MissingPermission")
     private suspend fun commandLocked(
         opcode: Int,
         payload: ByteArray = byteArrayOf(),
+    ): FreeInkProtocol.Reply = exchangeLocked(opcode, payload).requireOk()
+
+    @SuppressLint("MissingPermission")
+    private suspend fun exchangeLocked(
+        opcode: Int,
+        payload: ByteArray = byteArrayOf(),
+        timeoutMs: Long = 10_000,
     ): FreeInkProtocol.Reply {
-        check(_state.value.phase == BlePhase.CONNECTED) { "墨水屏尚未连接" }
+        if (_state.value.phase != BlePhase.CONNECTED) throw BleTransportException("墨水屏尚未连接")
         val seq = nextSequence()
         writeCharacteristic(
             commandCharacteristic ?: error("CMD 特征值不可用"),
             FreeInkProtocol.frame(opcode, seq, payload),
         )
-        val reply = waitForReply(opcode or 0x80, seq, 10_000)
-        check(reply.status == FreeInkProtocol.STATUS_OK) {
-            "设备拒绝命令 0x${opcode.toString(16)}：${FreeInkProtocol.statusName(reply.status)}"
-        }
-        return reply
+        return waitForReply(opcode or 0x80, seq, timeoutMs)
     }
 
     private suspend fun waitForDone(sequence: Int, timeoutMs: Long) {
@@ -597,70 +560,54 @@ class FreeInkBleManager(context: Context) {
     }
 
     private suspend fun waitForReply(opcode: Int, sequence: Int, timeoutMs: Long): FreeInkProtocol.Reply {
-        val match = takePending(opcode, sequence)
-        if (match != null) {
-            return match
-        }
-        return withTimeout(timeoutMs) {
-            while (true) {
-                val reply = FreeInkProtocol.parseReply(notifications.receive())
-                if (reply != null && reply.opcode == opcode && reply.sequence == sequence) {
-                    return@withTimeout reply
+        if (opcode == FreeInkProtocol.EVT_DONE) {
+            val pending = pendingEvents.iterator()
+            while (pending.hasNext()) {
+                val event = pending.next()
+                if (event.sequence == sequence) {
+                    pending.remove()
+                    return event
                 }
-                if (reply != null) {
-                    pendingNotifications.addLast(
-                        byteArrayOf(
-                            reply.opcode.toByte(),
-                            reply.sequence.toByte(),
-                            reply.status.toByte(),
-                        ) + reply.payload,
-                    )
+            }
+        }
+        val incoming = notifications
+        return withTimeoutOrNull(timeoutMs) {
+            while (true) {
+                val reply = FreeInkProtocol.parseReply(incoming.receive())
+                if (reply != null && reply.opcode == opcode && reply.sequence == sequence) {
+                    return@withTimeoutOrNull reply
+                }
+                if (reply?.opcode == FreeInkProtocol.EVT_DONE && reply.sequence == sequence) {
+                    pendingEvents.addLast(reply)
                 }
             }
             error("unreachable")
-        }
-    }
-
-    private fun takePending(opcode: Int, sequence: Int): FreeInkProtocol.Reply? {
-        val iterator = pendingNotifications.iterator()
-        while (iterator.hasNext()) {
-            val reply = FreeInkProtocol.parseReply(iterator.next())
-            if (reply?.opcode == opcode && reply.sequence == sequence) {
-                iterator.remove()
-                return reply
-            }
-        }
-        return null
+        } ?: throw BleReplyTimeout()
     }
 
     @SuppressLint("MissingPermission")
     private suspend fun writeCharacteristic(
         characteristic: BluetoothGattCharacteristic,
         value: ByteArray,
+        writeType: Int = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT,
     ) {
-        val currentGatt = gatt ?: error("GATT 尚未连接")
+        val currentGatt = gatt ?: throw BleTransportException("蓝牙已断开")
         val deferred = CompletableDeferred<Unit>()
         characteristicWrite = deferred
-        val started = if (Build.VERSION.SDK_INT >= 33) {
-            currentGatt.writeCharacteristic(
-                characteristic,
-                value,
-                BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT,
-            ) == BluetoothStatusCodes.SUCCESS
-        } else {
-            @Suppress("DEPRECATION")
-            characteristic.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-            @Suppress("DEPRECATION")
-            currentGatt.writeCharacteristic(characteristic.apply { this.value = value })
-        }
-        if (!started) {
-            characteristicWrite = null
-            error("无法开始 GATT 写入")
-        }
         try {
-            withTimeout(10_000) { deferred.await() }
+            val started = if (Build.VERSION.SDK_INT >= 33) {
+                currentGatt.writeCharacteristic(characteristic, value, writeType) == BluetoothStatusCodes.SUCCESS
+            } else {
+                @Suppress("DEPRECATION")
+                characteristic.writeType = writeType
+                @Suppress("DEPRECATION")
+                currentGatt.writeCharacteristic(characteristic.apply { this.value = value })
+            }
+            if (!started) throw BleTransportException("无法开始蓝牙写入")
+            withTimeoutOrNull(10_000) { deferred.await() }
+                ?: throw BleTransportException("蓝牙写入超时")
         } finally {
-            characteristicWrite = null
+            if (characteristicWrite === deferred) characteristicWrite = null
         }
     }
 
@@ -702,6 +649,9 @@ class FreeInkBleManager(context: Context) {
     }
 
     companion object {
+        private val FREEINK_MODELS = listOf("ZKC21V", "ZKC42V")
+        private val SERVICE_UUID = ParcelUuid(FreeInkProtocol.serviceUuid)
+        private val OLD_SERVICE_UUID = ParcelUuid(FreeInkProtocol.oldServiceUuid)
         private val CCCD_UUID =
             UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
     }
