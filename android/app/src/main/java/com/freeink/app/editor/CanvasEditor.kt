@@ -29,6 +29,8 @@ internal class CanvasEditor(initialBoard: BoardType) {
     var selected by mutableIntStateOf(-1)
         private set
     val selection get() = page.elements.getOrNull(selected)
+    val canClear get() = page.ink != null || page.elements.isNotEmpty() ||
+        page.paper.title.isNotEmpty() || page.paper.body.isNotEmpty()
     val canUndo get() = past.isNotEmpty()
     val canRedo get() = future.isNotEmpty()
 
@@ -85,6 +87,8 @@ internal class CanvasEditor(initialBoard: BoardType) {
     }
 
     fun clear() {
+        cancelGesture()
+        if (!canClear) return
         selected = -1
         commit(CanvasDocument(page.board, Paper(template = page.paper.template, background = page.paper.background)))
     }

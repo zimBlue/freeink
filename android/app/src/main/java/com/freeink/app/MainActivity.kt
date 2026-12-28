@@ -53,6 +53,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
@@ -66,7 +67,6 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -1433,7 +1433,7 @@ private fun FreeInkApp(viewModel: FreeInkViewModel, activity: Activity) {
             snackbar.showSnackbar(state.status)
         }
     }
-    var fullScreen by rememberSaveable { mutableStateOf(false) }
+    var fullScreen by rememberSaveable(state.screen) { mutableStateOf(false) }
     val immersive = fullScreen && state.screen == AppScreen.CREATE
     MaterialTheme {
         Scaffold(
@@ -1616,7 +1616,7 @@ private fun DeviceScreen(state: UiState, viewModel: FreeInkViewModel, activity: 
             LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
         }
         if (state.ble.phase == BlePhase.CONNECTED || state.connectionBusy) {
-            TextButton(
+            FilledTonalButton(
                 onClick = { viewModel.disconnect() },
                 modifier = Modifier.align(Alignment.End),
             ) {
@@ -1640,9 +1640,9 @@ private fun DeviceChoiceDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("请选择要连接的设备。不确定是哪台？用 NFC 轻贴产品后移开，即可自动连接已写入设备地址的墨水屏。")
-                LazyColumn(Modifier.heightIn(max = 224.dp)) {
+                LazyColumn(Modifier.heightIn(max = 224.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     items(devices, key = { it.address }) { device ->
-                        TextButton(
+                        FilledTonalButton(
                             onClick = { onSelect(device) },
                             modifier = Modifier.fillMaxWidth(),
                         ) {
@@ -1655,8 +1655,8 @@ private fun DeviceChoiceDialog(
                 }
             }
         },
-        confirmButton = { TextButton(onClick = onNfc) { Text("使用 NFC") } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+        confirmButton = { Button(onClick = onNfc) { Text("使用 NFC") } },
+        dismissButton = { FilledTonalButton(onClick = onDismiss) { Text("取消") } },
     )
 }
 

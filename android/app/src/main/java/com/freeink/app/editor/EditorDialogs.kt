@@ -34,11 +34,11 @@ internal fun LetteringDialog(editor: CanvasEditor, position: IntOffset, onDismis
             }
         },
         confirmButton = {
-            TextButton(onClick = { editor.putText(item); onDismiss() }, enabled = content.isNotBlank() && fits) {
+            Button(onClick = { editor.putText(item); onDismiss() }, enabled = content.isNotBlank() && fits) {
                 Text("确定")
             }
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+        dismissButton = { FilledTonalButton(onClick = onDismiss) { Text("取消") } },
     )
 }
 
@@ -54,10 +54,23 @@ private fun Setting(label: String, checked: Boolean, onChange: (Boolean) -> Unit
 internal fun PhotoOptions(state: UiState, viewModel: FreeInkViewModel) {
     Spacer(Modifier.height(12.dp))
     HorizontalDivider()
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-        TextButton(onClick = { viewModel.updateImageOptions(rotate = (state.rotate + 90) % 360) }) { Text("旋转 90°") }
-        TextButton(onClick = { viewModel.updateImageOptions(mirrorX = !state.mirrorX) }) { Text("水平镜像") }
-        TextButton(onClick = { viewModel.updateImageOptions(mirrorY = !state.mirrorY) }) { Text("垂直镜像") }
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        val padding = PaddingValues(horizontal = 4.dp)
+        FilledTonalButton(
+            onClick = { viewModel.updateImageOptions(rotate = (state.rotate + 90) % 360) },
+            modifier = Modifier.weight(1f),
+            contentPadding = padding,
+        ) { Text("旋转 90°") }
+        FilledTonalButton(
+            onClick = { viewModel.updateImageOptions(mirrorX = !state.mirrorX) },
+            modifier = Modifier.weight(1f),
+            contentPadding = padding,
+        ) { Text("水平镜像") }
+        FilledTonalButton(
+            onClick = { viewModel.updateImageOptions(mirrorY = !state.mirrorY) },
+            modifier = Modifier.weight(1f),
+            contentPadding = padding,
+        ) { Text("垂直镜像") }
     }
     Text("黑白阈值 ${state.threshold.toInt()}")
     Slider(state.threshold, { viewModel.updateImageOptions(threshold = it) }, valueRange = 0f..255f)

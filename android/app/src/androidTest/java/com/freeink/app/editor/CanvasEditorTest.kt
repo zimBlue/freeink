@@ -34,7 +34,29 @@ class CanvasEditorTest {
     )
     private val paper = Paper(template = TextCardTemplate.SOLID)
     private val base = paper.preview(large, null, measurer).bitmap
-    private val editor = CanvasEditor(large).apply { changePaper(paper) }
+    private val editor = CanvasEditor(large)
+
+    @Test
+    fun newCanvasIsBlankAndClearingKeepsTheBackgroundAndCanBeUndone() {
+        assertFalse(editor.canClear)
+        assertFalse(editor.canUndo)
+        val document = editor.page
+        assertEquals(TextCardTemplate.SOLID, document.paper.template)
+        assertTrue(document.render(document.paper.preview(large, null, measurer).bitmap).sameAs(base))
+
+        editor.changePaper(paper.copy(background = Ink.RED))
+        editor.use(Tool.RECT)
+        editor.begin(IntOffset(50, 60), base)
+        editor.finish()
+        val drawn = editor.page
+        assertTrue(editor.canClear)
+        editor.clear()
+        assertFalse(editor.canClear)
+        assertNull(editor.selection)
+        assertEquals(Ink.RED, editor.page.paper.background)
+        editor.undo()
+        assertSame(drawn, editor.page)
+    }
 
     @Test
     fun sendingRequiresMatchingSizeColorFormatAndAppMode() {

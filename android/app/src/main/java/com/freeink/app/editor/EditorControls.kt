@@ -5,7 +5,6 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
@@ -51,12 +50,12 @@ internal fun Presets(
         Text("预设", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
         Spacer(Modifier.weight(1f))
         when (template) {
-            TextCardTemplate.PHOTO -> TextButton(onClick = pickPhoto) { Text("更换图片") }
+            TextCardTemplate.PHOTO -> FilledTonalButton(onClick = pickPhoto) { Text("更换图片") }
             TextCardTemplate.SOLID -> {
                 Text("背景色", style = MaterialTheme.typography.labelMedium)
                 Swatches(palette, paper.background) { editor.changePaper(paper.copy(background = it)) }
             }
-            else -> TextButton(onClick = editNote) {
+            else -> FilledTonalButton(onClick = editNote) {
                 Icon(Icons.Default.Edit, null, Modifier.size(16.dp))
                 Text(" 编辑标题与正文")
             }
@@ -120,10 +119,17 @@ internal fun BoardActions(
     val manual = state.ble.phase != BlePhase.CONNECTED && !state.connectionBusy
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.weight(1f)) {
-            Row(Modifier.heightIn(min = 48.dp).clickable(enabled = manual) { sizes = true },
-                verticalAlignment = Alignment.CenterVertically) {
-                Text("${board.visibleWidth}×${board.visibleHeight}", style = MaterialTheme.typography.labelLarge, maxLines = 1)
-                if (manual) Icon(Icons.Default.ArrowDropDown, "选择预览尺寸", Modifier.size(16.dp))
+            val resolution = "${board.visibleWidth}×${board.visibleHeight}"
+            if (manual) {
+                FilledTonalButton(
+                    onClick = { sizes = true },
+                    contentPadding = PaddingValues(horizontal = 8.dp),
+                ) {
+                    Text(resolution, style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                    Icon(Icons.Default.ArrowDropDown, "选择预览尺寸", Modifier.size(16.dp))
+                }
+            } else {
+                Text(resolution, style = MaterialTheme.typography.labelLarge)
             }
             DropdownMenu(expanded = sizes, onDismissRequest = { sizes = false }) {
                 BoardType.entries.forEach {
@@ -214,9 +220,25 @@ internal fun ToolRack(editor: CanvasEditor, palette: List<Ink>, editText: () -> 
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Swatches(palette, editor.color, editor::choose)
         Spacer(Modifier.weight(1f))
-        if (tool == Tool.PEN || tool == Tool.RECT || tool == Tool.CIRCLE) {
+        if (item != null) {
+            if (item.kind == Tool.TEXT) {
+                IconButton(onClick = editText, modifier = Modifier.width(40.dp)) {
+                    Icon(Icons.Default.Edit, "编辑文字")
+                }
+            }
+            IconButton(onClick = editor::delete, modifier = Modifier.width(40.dp)) {
+                Icon(Icons.Default.DeleteOutline, "删除选中对象")
+            }
+        } else if (tool == Tool.PEN || tool == Tool.RECT || tool == Tool.CIRCLE) {
             Box {
-                TextButton(onClick = { widths = true }) { Text("线宽 ${editor.weight} px ▾") }
+                FilledTonalButton(
+                    onClick = { widths = true },
+                    contentPadding = PaddingValues(horizontal = 8.dp),
+                ) {
+                    Icon(Icons.Default.LineWeight, "线宽", Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("${editor.weight} px", maxLines = 1)
+                }
                 DropdownMenu(expanded = widths, onDismissRequest = { widths = false }) {
                     listOf(1, 2, 3, 5, 8, 12, 16).forEach { px ->
                         DropdownMenuItem(text = { Text("$px px") }, onClick = { editor.weight = px; widths = false })
@@ -224,13 +246,15 @@ internal fun ToolRack(editor: CanvasEditor, palette: List<Ink>, editText: () -> 
                 }
             }
         }
-        if (item != null) {
-            if (item.kind == Tool.TEXT) IconButton(onClick = editText) { Icon(Icons.Default.Edit, "编辑文字") }
-            IconButton(onClick = editor::delete) { Icon(Icons.Default.DeleteOutline, "删除选中对象") }
-        } else {
-            TextButton(onClick = editor::clear, enabled = editor.page.let {
-                it.ink != null || it.elements.isNotEmpty() || it.paper.title.isNotEmpty() || it.paper.body.isNotEmpty()
-            }) { Text("清空") }
+        Spacer(Modifier.width(6.dp))
+        Button(
+            onClick = editor::clear,
+            enabled = editor.canClear,
+            contentPadding = PaddingValues(horizontal = 12.dp),
+        ) {
+            Icon(Icons.Default.DeleteSweep, null, Modifier.size(18.dp))
+            Spacer(Modifier.width(4.dp))
+            Text("清空", maxLines = 1)
         }
     }
     if (item != null) {

@@ -26,7 +26,7 @@ internal enum class Tool(val label: String) {
 }
 
 internal data class Paper(
-    val template: TextCardTemplate = TextCardTemplate.RED_HEADER,
+    val template: TextCardTemplate = TextCardTemplate.SOLID,
     val title: AnnotatedString = AnnotatedString(""),
     val body: AnnotatedString = AnnotatedString(""),
     val titlePlacement: TextBoxPlacement = template.placement(true),

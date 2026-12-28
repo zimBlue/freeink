@@ -1,6 +1,7 @@
 package com.freeink.app.editor
 
 import android.app.Activity
+import android.content.pm.ActivityInfo
 import android.graphics.Bitmap
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -87,15 +88,22 @@ internal fun CreationScreen(
         BackHandler {
             if (previewOnly) previewOnly = false else onFullScreen(false)
         }
+        // Entering landscape can recreate the activity. Keep the original orientation
+        // request until the user leaves full screen, including a stop in preview mode.
+        val originalOrientation = rememberSaveable { activity.requestedOrientation }
         DisposableEffect(activity) {
+            activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
             val window = activity.window
             val controller = WindowCompat.getInsetsController(window, window.decorView)
             val behavior = controller.systemBarsBehavior
             controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
             controller.hide(WindowInsetsCompat.Type.systemBars())
             onDispose {
-                controller.show(WindowInsetsCompat.Type.systemBars())
-                controller.systemBarsBehavior = behavior
+                if (!activity.isChangingConfigurations) {
+                    controller.show(WindowInsetsCompat.Type.systemBars())
+                    controller.systemBarsBehavior = behavior
+                    activity.requestedOrientation = originalOrientation
+                }
             }
         }
     }
