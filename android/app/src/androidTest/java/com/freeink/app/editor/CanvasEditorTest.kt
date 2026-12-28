@@ -1,0 +1,158 @@
+package com.freeink.app.editor
+
+import android.graphics.Color
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.freeink.app.BoardType
+import com.freeink.app.UiState
+import com.freeink.app.ble.BlePhase
+import com.freeink.app.ble.BleState
+import com.freeink.app.ble.FreeInkProtocol
+import com.freeink.app.cards.TextCardTemplate
+import com.freeink.app.image.BwrQuantizer
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+
+@RunWith(AndroidJUnit4::class)
+class CanvasEditorTest {
+    private val large = BoardType.ZKC42V
+    private val small = BoardType.ZKC21V
+    private val paper = Paper(template = TextCardTemplate.SOLID)
+    private val base = paper.render(large, null)
+    private val editor = CanvasEditor(large).apply { changePaper(paper) }
+
+    @Test
+    fun sendingRequiresMatchingSizeColorFormatAndAppMode() {
+        assertEquals(small, BoardType.fromSize(128, 250))
+        assertEquals(large, BoardType.fromSize(400, 300))
+        assertNull(BoardType.fromSize(400, 250))
+        val info = FreeInkProtocol.DeviceInfo(1, 128, 250, 2, 240)
+        fun state(device: FreeInkProtocol.DeviceInfo) =
+            UiState(board = small, ble = BleState(phase = BlePhase.CONNECTED, info = device))
+        assertTrue(state(info).canSendCanvas)
+        assertEquals(listOf(Ink.BLACK, Ink.WHITE, Ink.RED), state(info).canvasPalette)
+        assertFalse(state(info.copy(maxChunk = 0)).canSendCanvas)
+        assertFalse(state(info.copy(format = 1)).canSendCanvas)
+        assertFalse(state(info.copy(height = 122)).canSendCanvas)
+        assertFalse(UiState().canSendCanvas)
+    }
+
+    @Test
+    fun floodDoesNotWrapRowsOrCrossDiagonalCorners() {
+        val source = intArrayOf(0, 0, 1, 1, 0, 1, 0, 1, 0)
+        val result = IntArray(9)
+        floodFill(source, result, 3, 2, 2)
+        assertArrayEquals(intArrayOf(0, 0, 2, 0, 0, 2, 0, 0, 0), result)
+    }
+
+    @Test
+    fun penAndFillAreSeparateUndoStepsAndCancellationRestoresThePreviousBitmap() {
+        editor.use(Tool.PEN)
+        editor.weight = 1
+        editor.begin(IntOffset(100, 0), base)
+        editor.drag(IntOffset(100, 299))
+        editor.finish()
+        val line = editor.page
+        editor.begin(IntOffset(10, 10), base)
+        editor.cancelGesture()
+        assertSame(line, editor.page)
+        editor.use(Tool.FILL)
+        editor.choose(Ink.RED)
+        editor.begin(IntOffset(0, 0), base)
+        editor.finish()
+        val output = editor.page.render(base)
+        assertEquals(Ink.RED.argb, output.getPixel(99, 299))
+        assertEquals(Color.BLACK, output.getPixel(100, 150))
+        assertEquals(Color.WHITE, output.getPixel(101, 150))
+        editor.undo()
+        assertSame(line, editor.page)
+        editor.redo()
+        assertTrue(output.sameAs(editor.page.render(base)))
+    }
+
+    @Test
+    fun filledObjectMovesWithItsContentsAndCanBeNudgedAndDeleted() {
+        editor.use(Tool.RECT)
+        editor.begin(IntOffset(10, 10), base)
+        editor.drag(IntOffset(40, 30))
+        editor.finish()
+        editor.use(Tool.FILL)
+        editor.choose(Ink.RED)
+        editor.begin(IntOffset(20, 20), base)
+        editor.finish()
+        editor.use(Tool.MOVE)
+        editor.begin(IntOffset(20, 20), base)
+        editor.drag(IntOffset(70, 80))
+        editor.finish()
+        editor.nudge(1, 0)
+        assertEquals(IntOffset(61, 70), editor.selection!!.origin)
+        editor.grid = 10
+        val frame = editor.page.render(base)
+        assertEquals(Ink.RED.argb, frame.getPixel(70, 80))
+        assertEquals(Color.WHITE, frame.getPixel(20, 20))
+        assertEquals(Color.BLACK, frame.getPixel(61, 70))
+        editor.delete()
+        assertTrue(editor.page.render(base).sameAs(base))
+        editor.undo()
+        assertTrue(editor.page.render(base).sameAs(frame))
+    }
+
+    @Test
+    fun largeCircleAndTextStayInBoundsWhenChangingBoard() {
+        editor.use(Tool.CIRCLE)
+        editor.begin(IntOffset.Zero, base)
+        editor.drag(IntOffset(399, 299))
+        editor.finish()
+        assertEquals(IntSize(300, 300), editor.selection!!.size)
+        editor.use(Tool.TEXT)
+        editor.putText(Element.label("测试\nInk", IntOffset(399, 299), Ink.BLACK, 24))
+        editor.nudge(1, 1)
+        val original = editor.page
+        editor.setBoard(small)
+        for (element in editor.page.elements) {
+            assertTrue(element.origin.x + element.size.width <= 250)
+            assertTrue(element.origin.y + element.size.height <= 122)
+        }
+        editor.setBoard(large)
+        assertSame(original, editor.page)
+    }
+
+    @Test
+    fun templatesRetainNoteAndObjectsAndDrawVisibleBoardSize() {
+        editor.putText(Element.label("Ink", IntOffset(30, 20), Ink.BLACK, 16))
+        for (board in BoardType.entries) {
+            editor.setBoard(board)
+            for (template in TextCardTemplate.entries) {
+                editor.changePaper(paper.copy(template = template, title = "标题", body = "第一行\n第二行"))
+                val output = editor.page.paper.render(board, null)
+                assertEquals(board.visibleWidth, output.width)
+                assertEquals(board.visibleHeight, output.height)
+                assertEquals("Ink", editor.page.elements.single().text)
+                if (template == TextCardTemplate.RED_HEADER) assertEquals(Ink.RED.argb, output.getPixel(1, 1))
+                if (template == TextCardTemplate.STATUS) assertEquals(Ink.RED.argb, output.getPixel(board.visibleWidth / 40, 40))
+            }
+        }
+    }
+
+    @Test
+    fun wireFormatUsesPanelOrientationAndPadsSixWhiteColumnsOnlyOnSmallBoard() {
+        for (board in BoardType.entries) {
+            val source = paper.render(board, null)
+            source.setPixel(5, 8, Color.BLACK)
+            source.setPixel(board.visibleWidth - 1, board.visibleHeight - 1, Ink.RED.argb)
+            val encoded = BwrQuantizer.forPanel(source, board)
+            val out = encoded.previewBitmap
+            if (board == small) {
+                assertEquals(8000, encoded.wirePayload.size)
+                assertEquals(Color.BLACK, out.getPixel(8, 5))
+                assertEquals(Ink.RED.argb, out.getPixel(121, 249))
+                for (x in 122..127) for (y in 0..249) assertEquals(Color.WHITE, out.getPixel(x, y))
+            } else {
+                assertEquals(30000, encoded.wirePayload.size)
+                assertTrue(source.sameAs(out))
+            }
+        }
+    }
+}

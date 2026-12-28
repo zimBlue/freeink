@@ -456,7 +456,7 @@ class FreeInkBleManager(context: Context) {
         operationMutex.withLock {
             val info = _state.value.info ?: infoLocked()
             val expected = 2 * ((info.width + 7) / 8) * info.height
-            check(info.format == 2) { "设备返回了不支持的图像格式 ${info.format}" }
+            check(info.format == FreeInkProtocol.FORMAT_BWR) { "设备返回了不支持的图像格式 ${info.format}" }
             check(payload.size == expected) {
                 "图像大小不匹配，实际 ${payload.size}，需要 $expected"
             }
