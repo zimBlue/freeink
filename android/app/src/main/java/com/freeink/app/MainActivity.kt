@@ -52,7 +52,6 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -94,8 +93,7 @@ import com.freeink.app.cards.CalendarOnlineClient
 import com.freeink.app.cards.StatusCardKind
 import com.freeink.app.cards.StatusCardRenderer
 import com.freeink.app.cards.StatusImageCard
-import com.freeink.app.cards.TextCardRenderer
-import com.freeink.app.cards.TextCardTemplate
+import com.freeink.app.cards.TextCardDraft
 import com.freeink.app.cards.WeatherClient
 import com.freeink.app.data.SavedTag
 import com.freeink.app.data.TagStore
@@ -103,6 +101,8 @@ import com.freeink.app.image.BwrQuantizer
 import com.freeink.app.image.TestCardGenerator
 import com.freeink.app.nfc.NfcManager
 import com.freeink.app.nfc.NfcTagContract
+import com.freeink.app.ui.CreativeScreen
+import com.freeink.app.ui.DrawingBoard
 import com.freeink.app.ui.MoreScreen
 import com.freeink.app.update.AppUpdates
 import com.freeink.app.update.DownloadedApp
@@ -133,6 +133,7 @@ enum class AppScreen {
     IMAGE,
     CALENDAR,
     TEXT,
+    DRAWING,
     MORE,
 }
 
@@ -206,10 +207,6 @@ data class UiState(
     val stretch: Boolean = false,
     val calendarDate: String = LocalDate.now().toString(),
     val calendarCity: String = "苏州",
-    val textTitle: String = "",
-    val textBody: String = "",
-    val textTemplate: TextCardTemplate = TextCardTemplate.RED_HEADER,
-    val textCentered: Boolean = false,
     val cardBitmap: Bitmap? = null,
     val uploadSent: Int = 0,
     val uploadTotal: Int = 0,
@@ -252,6 +249,8 @@ class FreeInkViewModel(application: Application) : AndroidViewModel(application)
 
     val ble = FreeInkBleManager(application)
     val nfc = NfcManager(application)
+    internal val noteDraft = TextCardDraft()
+    internal val drawingBoard = DrawingBoard()
     private val tagStore = TagStore(application)
     private var nfcReaderRequest = 0
     private var pendingNfcTag: NfcTagContract.TagLaunchInfo? = null
@@ -1171,13 +1170,27 @@ class FreeInkViewModel(application: Application) : AndroidViewModel(application)
         sendBitmap(bitmap, _state.value.board, sourceTag = "card")
     }
 
+    internal fun sendArtwork(bitmap: Bitmap, board: BoardType, source: AppScreen) {
+        val current = _state.value
+        if (!current.displayAvailable) return
+        val target = ble.state.value
+        val address = target.address
+        val connectedBoard = boardFromInfo(target) ?: current.board
+        if (target.phase != BlePhase.CONNECTED || address == null || connectedBoard != board) {
+            showStatus("墨水屏已切换。请确认画布尺寸后重新发送。")
+            return
+        }
+        sendBitmap(bitmap, board, sourceTag = source.name, artworkTarget = address)
+    }
+
     private fun sendBitmap(
         source: Bitmap,
         board: BoardType = _state.value.board,
         sourceTag: String? = null,
+        artworkTarget: String? = null,
     ) {
         val current = _state.value
-        if (current.firmwareUpdate.active || current.clearing) return
+        if (current.firmwareUpdate.active || current.clearing || current.uploadActive) return
         if (current.ble.inBootloader) {
             showStatus("设备处于固件恢复模式，请在「更多」中更新固件。")
             return
@@ -1195,27 +1208,39 @@ class FreeInkViewModel(application: Application) : AndroidViewModel(application)
         }
         uploadJob = viewModelScope.launch(Dispatchers.Default) {
             try {
+                val useImageOptions = artworkTarget == null
+                val rotate = if (useImageOptions) current.rotate else 0
                 val autoRotate = board == BoardType.ZKC21V &&
-                    current.rotate == 0 &&
-                    !current.manualRotation &&
+                    rotate == 0 &&
+                    (!useImageOptions || !current.manualRotation) &&
                     source.width > source.height
                 val rotated = BwrQuantizer.prepareForDevice(
                     source = source,
                     width = board.width,
                     height = board.height,
                     isZkc21 = board == BoardType.ZKC21V,
-                    rotate = if (autoRotate) 90 else current.rotate,
-                    mirrorX = current.mirrorX,
-                    mirrorY = current.mirrorY || board == BoardType.ZKC21V,
-                    stretch = current.stretch,
+                    rotate = if (autoRotate) 90 else rotate,
+                    mirrorX = useImageOptions && current.mirrorX,
+                    mirrorY = board == BoardType.ZKC21V || (useImageOptions && current.mirrorY),
+                    stretch = useImageOptions && current.stretch,
                 )
-                val result = BwrQuantizer.quantize(
-                    rotated,
-                    threshold = current.threshold.toInt(),
-                    redThreshold = current.redThreshold.toInt(),
-                    dither = current.dither,
-                )
+                val result = if (useImageOptions) {
+                    BwrQuantizer.quantize(
+                        rotated,
+                        threshold = current.threshold.toInt(),
+                        redThreshold = current.redThreshold.toInt(),
+                        dither = current.dither,
+                    )
+                } else {
+                    BwrQuantizer.quantize(rotated)
+                }
                 withContext(Dispatchers.Main) {
+                    if (artworkTarget != null) {
+                        val connected = ble.state.value
+                        check(connected.phase == BlePhase.CONNECTED && connected.address == artworkTarget) {
+                            "与目标墨水屏的连接已断开，请重新连接后发送。"
+                        }
+                    }
                     _state.update { it.copy(status = "开始传输") }
                     ble.upload(result.wirePayload) { progress ->
                         _state.update {
@@ -1299,36 +1324,6 @@ class FreeInkViewModel(application: Application) : AndroidViewModel(application)
                 )
             }
         }
-    }
-
-    fun updateTextTitle(value: String) {
-        _state.update { it.copy(textTitle = value) }
-    }
-
-    fun updateTextBody(value: String) {
-        _state.update { it.copy(textBody = value) }
-    }
-
-    fun updateTextTemplate(value: TextCardTemplate) {
-        _state.update { it.copy(textTemplate = value) }
-    }
-
-    fun updateTextCentered(value: Boolean) {
-        _state.update { it.copy(textCentered = value) }
-    }
-
-    fun renderText() {
-        val current = _state.value
-        val board = current.board
-        val bitmap = TextCardRenderer.render(
-            width = board.visibleWidth,
-            height = board.visibleHeight,
-            title = current.textTitle,
-            body = current.textBody,
-            template = current.textTemplate,
-            centered = current.textCentered,
-        )
-        _state.update { it.copy(cardBitmap = bitmap, status = "便签已生成") }
     }
 
     private fun boardFromInfo(state: BleState): BoardType? =
@@ -1458,11 +1453,13 @@ private fun FreeInkApp(viewModel: FreeInkViewModel, activity: Activity) {
                         label = { Text("日历") },
                     )
                     NavigationBarItem(
-                        selected = state.screen == AppScreen.TEXT,
-                        onClick = { viewModel.selectScreen(AppScreen.TEXT) },
+                        selected = state.screen == AppScreen.TEXT || state.screen == AppScreen.DRAWING,
+                        onClick = {
+                            if (state.screen != AppScreen.DRAWING) viewModel.selectScreen(AppScreen.TEXT)
+                        },
                         enabled = !state.firmwareUpdate.active,
                         icon = { Icon(Icons.Default.TextFields, null) },
-                        label = { Text("便签") },
+                        label = { Text("创作") },
                     )
                     NavigationBarItem(
                         selected = state.screen == AppScreen.MORE,
@@ -1484,7 +1481,7 @@ private fun FreeInkApp(viewModel: FreeInkViewModel, activity: Activity) {
                     AppScreen.HOME -> HomeScreen(state, viewModel, activity)
                     AppScreen.IMAGE -> ImageScreen(state, viewModel)
                     AppScreen.CALENDAR -> CalendarScreen(state, viewModel)
-                    AppScreen.TEXT -> TextScreen(state, viewModel)
+                    AppScreen.TEXT, AppScreen.DRAWING -> CreativeScreen(state, viewModel)
                     AppScreen.MORE -> MoreScreen(state, viewModel, activity)
                 }
             }
@@ -1745,71 +1742,7 @@ private fun CalendarScreen(state: UiState, viewModel: FreeInkViewModel) {
 }
 
 @Composable
-private fun TextScreen(state: UiState, viewModel: FreeInkViewModel) {
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        OutlinedTextField(
-            value = state.textTitle,
-            onValueChange = viewModel::updateTextTitle,
-            label = { Text("标题") },
-            modifier = Modifier.fillMaxWidth(),
-        )
-        OutlinedTextField(
-            value = state.textBody,
-            onValueChange = viewModel::updateTextBody,
-            label = { Text("正文") },
-            minLines = 5,
-            modifier = Modifier.fillMaxWidth(),
-        )
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            TextCardTemplate.entries.forEach { template ->
-                FilterChip(
-                    selected = state.textTemplate == template,
-                    onClick = { viewModel.updateTextTemplate(template) },
-                    label = {
-                        Text(
-                            when (template) {
-                                TextCardTemplate.RED_HEADER -> "红顶"
-                                TextCardTemplate.STATUS -> "状态牌"
-                                TextCardTemplate.SIMPLE -> "极简"
-                            },
-                        )
-                    },
-                )
-            }
-        }
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text("居中对齐")
-            Switch(
-                checked = state.textCentered,
-                onCheckedChange = viewModel::updateTextCentered,
-            )
-        }
-        Button(onClick = { viewModel.renderText() }) {
-            Text("生成便签卡")
-        }
-        BitmapPreview(state.cardBitmap)
-        Button(
-            onClick = { state.cardBitmap?.let(viewModel::sendCard) },
-            enabled = state.cardBitmap != null,
-        ) {
-            Text("发送到墨水屏")
-        }
-        UploadStatus(state, viewModel)
-    }
-}
-
-@Composable
-private fun UploadStatus(
+internal fun UploadStatus(
     state: UiState,
     viewModel: FreeInkViewModel,
 ) {
