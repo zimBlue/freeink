@@ -35,7 +35,7 @@ cd android
 | `MainActivity.kt` | Activity、ViewModel、导航、设备和日历界面 |
 | `editor/CanvasDocument.kt` | 预设底图、笔迹、可移动对象、区域填色和尺寸适配 |
 | `editor/CanvasEditor.kt` | 画布手势、像素微调、撤销和重做 |
-| `editor/CreationScreen.kt`、`EditorControls.kt`、`EditorDialogs.kt` | 创作主页、全屏、网格、工具与输入界面 |
+| `editor/CreationScreen.kt`、`EditorControls.kt`、`EditorDialogs.kt` | 创作页、全屏、网格、工具与输入界面 |
 | `ble/FreeInkProtocol.kt` | GATT UUID、命令帧、状态码、CRC32 |
 | `ble/FreeInkBleManager.kt` | 扫描、连接、串行 GATT 操作、图片上传和固件更新重连 |
 | `ble/FirmwareUpdate.kt` | OTA 镜像检查和固件分块传输 |
@@ -46,7 +46,8 @@ cd android
 | `cards/CalendarCardRenderer.kt` | 日历卡片绘制 |
 | `cards/CalendarOnlineClient.kt` | 在线农历、黄历、节气和节假日 |
 | `cards/WeatherClient.kt` | 在线天气及中文天气映射 |
-| `cards/TextCardRenderer.kt` | 文字便签卡片 |
+| `cards/TextCardRenderer.kt` | 按可视像素排版、量化富文本便签 |
+| `ui/TextEditorScreen.kt` | 便签富文本编辑、位置调整与合成预览 |
 | `cards/StatusCardRenderer.kt` | 内置状态牌卡片 |
 | `cards/StatusImageCatalog.kt` | 状态牌图片目录 |
 | `data/TagStore.kt` | 设备备注及偏好存储 |
@@ -120,13 +121,15 @@ Boot 的图片 INFO 返回有效尺寸及 `maxChunk=0`，App 据此显示恢复�
 
 ZKC21V 的用户预览使用正常方向的 250×122 横图。生成发送字节流时，对横图顺时针旋转 90°、垂直镜像并在右侧补白至 128×250。ZKC42V 使用原生横屏。两个平面按黑平面、红平面顺序发送，位定义及 CRC 算法见 [protocol.md](protocol.md)。
 
-### 主页创作
+### 统一创作画布
 
-1. 在「创作」选择红顶、红框或极简，然后点「编辑标题与正文」排版便签。红框沿用原状态牌的居中布局。选择「纯色」可改背景色，选择「相册」可导入图片作为底图。切换预设会保留笔迹和可移动对象。
+默认首页为「设备」，底部依次是设备、相册、日历、创作和更多。相册可以直接发送预览，也可用「在创作中编辑」将预览设为画布底图。
+
+1. 在「创作」选择红顶、红框或极简，然后点「编辑标题与正文」排版便签。可以选中部分文字修改字号、粗体、斜体和颜色，或调整整块文字的对齐、位置与宽度。点击「应用」后，便签和绘图会在同一张画布上预览。红框沿用原状态牌的居中布局。选择「纯色」可改背景色，选择「相册」可导入图片作为底图。切换预设会保留笔迹和可移动对象。
 2. 用画笔点按或拖动绘制。油漆填充相邻的同色像素，点击图形内部可给图形上色。选择「文字」后点画布放置文字。矩形和圆形可以拖出尺寸，也可以点按添加。
 3. 用「移动」选中单独添加的文字、矩形或圆形，拖动定位，或用方向键逐次移动 1 个可视像素。支持撤销、重做和删除。草稿由 ViewModel 在当前会话中保留，可切换页面、横竖屏和全屏。
 4. 网格菜单可选无网格或 1、5、10、20 像素间距。全屏时点眼睛图标只看作品，轻点画面返回编辑。辅助网格和选中框不写入发送图像。
-5. 离线可切换预览尺寸。连接后以 BLE INFO 的宽、高和图像格式为准，两个已支持板型均提供黑、白、红三色。相册参数只作用于底图，发送时仅做面板方向补偿和双平面打包。未知尺寸、未知格式和恢复模式下不可发送画布。
+5. 离线可在设备页或创作页切换预览尺寸。连接后以 BLE INFO 的宽、高和图像格式为准，两个已支持板型均提供黑、白、红三色。相册参数只作用于底图，发送时仅做面板方向补偿和双平面打包。未知尺寸、未知格式和恢复模式下不可发送画布。
 
 在 `android/` 目录运行 `sh gradlew :app:connectedDebugAndroidTest`，用模拟器或 Android 设备检查填色、撤销、移动、换板和两种面板的发送数据。BLE 传输及实体屏幕显示需要另行实测。
 

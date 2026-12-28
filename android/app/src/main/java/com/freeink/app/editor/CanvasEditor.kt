@@ -86,7 +86,7 @@ internal class CanvasEditor(initialBoard: BoardType) {
 
     fun clear() {
         selected = -1
-        commit(CanvasDocument(page.board, page.paper.copy(title = "", body = "")))
+        commit(CanvasDocument(page.board, Paper(template = page.paper.template, background = page.paper.background)))
     }
 
     fun use(tool: Tool) {

@@ -1,15 +1,32 @@
 package com.freeink.app.cards
 
 import android.graphics.Bitmap
-import android.graphics.Canvas
-import android.graphics.Color
-import android.graphics.Paint
-import android.graphics.Typeface
-import android.text.Layout
-import android.text.StaticLayout
-import android.text.TextPaint
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Canvas
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.CanvasDrawScope
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.TextMeasurer
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.drawText
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.sp
+import com.freeink.app.BoardType
+import com.freeink.app.image.BwrQuantizer
+import com.mohamedrejeb.richeditor.model.RichTextState
+import kotlin.math.roundToInt
 
-enum class TextCardTemplate(val label: String) {
+internal enum class TextCardTemplate(val label: String) {
     RED_HEADER("红顶"),
     STATUS("红框"),
     SIMPLE("极简"),
@@ -17,91 +34,164 @@ enum class TextCardTemplate(val label: String) {
     PHOTO("相册"),
 }
 
-object TextCardRenderer {
+internal data class TextBoxPlacement(
+    val left: Float,
+    val top: Float,
+    val width: Float,
+    val align: TextAlign,
+) {
+    fun constrained(): TextBoxPlacement {
+        val availableWidth = width.coerceIn(MIN_WIDTH, 1f)
+        return copy(
+            left = left.coerceIn(0f, 1f - availableWidth),
+            top = top.coerceIn(0f, 0.98f),
+            width = availableWidth,
+        )
+    }
+
+    companion object {
+        const val MIN_WIDTH = 0.02f
+    }
+}
+
+internal fun TextCardTemplate.placement(title: Boolean): TextBoxPlacement {
+    val centered = this == TextCardTemplate.STATUS
+    val margin = if (centered) 0.1f else 0.05f
+    val top = when (this) {
+        TextCardTemplate.RED_HEADER -> if (title) 0.035f else 0.29f
+        TextCardTemplate.STATUS -> if (title) 0.13f else 0.39f
+        else -> if (title) 0.06f else 0.26f
+    }
+    return TextBoxPlacement(margin, top, 1f - 2 * margin, if (centered) TextAlign.Center else TextAlign.Left)
+}
+
+// Store immutable text in the undo history. A dialog only edits a private copy.
+internal fun AnnotatedString.toEditor(): RichTextState {
+    val editor = RichTextState().setText(text)
+    for (span in spanStyles) {
+        editor.addSpanStyle(span.item, androidx.compose.ui.text.TextRange(span.start, span.end))
+    }
+    return editor
+}
+
+internal fun RichTextState.toCardText(): AnnotatedString {
+    val styledText = annotatedString
+    val documentText = toText()
+    // The editor uses one space per paragraph break in its editable text.
+    // Its style offsets also apply to the document with real line breaks.
+    return AnnotatedString(
+        text = documentText,
+        spanStyles = if (styledText.length == documentText.length) styledText.spanStyles else emptyList(),
+    )
+}
+
+internal object TextCardRenderer {
+    private val red = Color(0xFFC80000)
+    private val pixelDensity = Density(density = 1f, fontScale = 1f)
+
+    data class Preview(
+        val bitmap: Bitmap,
+        val titleBounds: Rect,
+        val bodyBounds: Rect,
+        val hasOverflow: Boolean,
+    )
+
+    fun defaultFontSize(board: BoardType, isTitle: Boolean): Int = when (board) {
+        BoardType.ZKC21V -> if (isTitle) 18 else 15
+        BoardType.ZKC42V -> if (isTitle) 30 else 24
+    }
+
+    fun defaultColor(template: TextCardTemplate, isTitle: Boolean): Color =
+        if (isTitle && template == TextCardTemplate.RED_HEADER) Color.White else Color.Black
+
     fun render(
-        width: Int,
-        height: Int,
-        title: String,
-        body: String,
+        board: BoardType,
         template: TextCardTemplate,
-        centered: Boolean = false,
-    ): Bitmap {
+        title: AnnotatedString,
+        body: AnnotatedString,
+        titlePlacement: TextBoxPlacement,
+        bodyPlacement: TextBoxPlacement,
+        measurer: TextMeasurer,
+    ): Preview {
+        val width = board.visibleWidth
+        val height = board.visibleHeight
+        val titleLayout = measure(board, template, title, titlePlacement, isTitle = true, measurer)
+        val bodyLayout = measure(board, template, body, bodyPlacement, isTitle = false, measurer)
         val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(bitmap)
-        canvas.drawColor(Color.WHITE)
-        val margin = maxOf(12, width / 20)
-        val red = Color.rgb(200, 0, 0)
-        val paint = Paint()
-        val w = width.toFloat()
-        val h = height.toFloat()
-
-        fun text(
-            content: String,
-            top: Int,
-            bottom: Int,
-            size: Int,
-            color: Int = Color.BLACK,
-            bold: Boolean = false,
-            middle: Boolean = false,
-            inset: Int = margin,
+        CanvasDrawScope().draw(
+            pixelDensity,
+            LayoutDirection.Ltr,
+            Canvas(bitmap.asImageBitmap()),
+            Size(width.toFloat(), height.toFloat()),
         ) {
-            if (content.isBlank() || top >= bottom) return
-            val pen = TextPaint().apply {
-                this.color = color
-                typeface = if (bold) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+            drawRect(Color.White)
+            when (template) {
+                TextCardTemplate.RED_HEADER -> drawRect(red, size = Size(size.width, size.height * 0.25f))
+                TextCardTemplate.STATUS -> {
+                    val inset = (size.width * 0.025f).roundToInt().toFloat()
+                    drawRect(
+                        color = red,
+                        topLeft = Offset(inset, inset),
+                        size = Size(size.width - 2 * inset, size.height - 2 * inset),
+                        style = Stroke(4f),
+                    )
+                }
+                TextCardTemplate.SIMPLE -> drawRect(
+                    color = Color.Black,
+                    topLeft = Offset(2f, 2f),
+                    size = Size(size.width - 4f, size.height - 4f),
+                    style = Stroke(2f),
+                )
+                TextCardTemplate.SOLID, TextCardTemplate.PHOTO -> Unit
             }
-            val align = if (centered || template == TextCardTemplate.STATUS) {
-                Layout.Alignment.ALIGN_CENTER
-            } else {
-                Layout.Alignment.ALIGN_NORMAL
+            for ((layout, bounds) in listOf(titleLayout, bodyLayout)) {
+                clipRect(bounds.left, bounds.top, bounds.right, bounds.bottom.coerceAtMost(size.height)) {
+                    drawText(layout, topLeft = bounds.topLeft)
+                }
             }
-            // Fit the same note on either panel, including explicit line breaks and CJK text.
-            var fontSize = size
-            var layout: StaticLayout
-            do {
-                pen.textSize = fontSize.toFloat()
-                fontSize--
-                layout = StaticLayout.Builder.obtain(content, 0, content.length, pen, width - inset * 2)
-                    .setAlignment(align)
-                    .setIncludePad(false)
-                    .build()
-            } while (layout.height > bottom - top && fontSize >= 9)
-            canvas.save()
-            canvas.clipRect(inset, top, width - inset, bottom)
-            val offset = if (middle) maxOf(0, (bottom - top - layout.height) / 2) else 0
-            canvas.translate(inset.toFloat(), (top + offset).toFloat())
-            layout.draw(canvas)
-            canvas.restore()
         }
+        val previewBitmap = BwrQuantizer.quantizePreview(bitmap)
+        bitmap.recycle()
+        return Preview(
+            bitmap = previewBitmap,
+            titleBounds = titleLayout.second,
+            bodyBounds = bodyLayout.second,
+            hasOverflow = (title.isNotBlank() && titleLayout.first.hasVisualOverflow) ||
+                (body.isNotBlank() && bodyLayout.first.hasVisualOverflow),
+        )
+    }
 
-        when (template) {
-            TextCardTemplate.RED_HEADER -> {
-                val header = minOf(64, height / 4)
-                paint.color = red
-                canvas.drawRect(0f, 0f, w, header.toFloat(), paint)
-                text(title, 0, header, header / 2, Color.WHITE, bold = true, middle = true)
-                text(body, header + margin, height - margin, minOf(26, width / 14))
-            }
-            TextCardTemplate.STATUS -> {
-                paint.color = red
-                paint.style = Paint.Style.STROKE
-                paint.strokeWidth = maxOf(4f, w / 80f)
-                val m = margin / 2f
-                canvas.drawRect(m, m, w - m, h - m, paint)
-                val status = listOf(title, body).filter(String::isNotBlank).joinToString("\n")
-                text(status, margin, height - margin, minOf(48, width / 8), bold = true, middle = true, inset = margin + 4)
-            }
-            TextCardTemplate.SIMPLE -> {
-                paint.color = Color.BLACK
-                paint.style = Paint.Style.STROKE
-                paint.strokeWidth = 3f
-                canvas.drawRect(2f, 2f, w - 2f, h - 2f, paint)
-                val split = if (title.isBlank()) margin else margin + minOf(50, height / 4)
-                text(title, margin, split, minOf(28, width / 14), bold = true)
-                text(body, split, height - margin, minOf(24, width / 15))
-            }
-            TextCardTemplate.SOLID, TextCardTemplate.PHOTO -> Unit
-        }
-        return bitmap
+    private fun measure(
+        board: BoardType,
+        template: TextCardTemplate,
+        text: AnnotatedString,
+        box: TextBoxPlacement,
+        isTitle: Boolean,
+        measurer: TextMeasurer,
+    ): Pair<TextLayoutResult, Rect> {
+        val left = (box.left * board.visibleWidth).roundToInt()
+        val top = (box.top * board.visibleHeight).roundToInt()
+        val width = (box.width * board.visibleWidth).roundToInt().coerceIn(1, board.visibleWidth - left)
+        val textWithInkStyles = AnnotatedString(
+            text = text.text,
+            spanStyles = text.spanStyles.map { it.copy(item = it.item.copy(background = Color.Unspecified)) },
+            paragraphStyles = text.paragraphStyles,
+        )
+        val layout = measurer.measure(
+            text = textWithInkStyles,
+            style = TextStyle(
+                color = defaultColor(template, isTitle),
+                fontSize = defaultFontSize(board, isTitle).sp,
+                fontWeight = if (isTitle) FontWeight.Bold else FontWeight.Normal,
+                textAlign = box.align,
+            ),
+            constraints = Constraints.fixedWidth(width).copy(maxHeight = board.visibleHeight - top),
+            density = pixelDensity,
+            layoutDirection = LayoutDirection.Ltr,
+        )
+        return layout to Rect(
+            offset = Offset(left.toFloat(), top.toFloat()),
+            size = Size(width.toFloat(), layout.size.height.coerceAtLeast(1).toFloat()),
+        )
     }
 }

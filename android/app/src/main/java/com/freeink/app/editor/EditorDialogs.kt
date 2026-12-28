@@ -1,6 +1,5 @@
 package com.freeink.app.editor
 
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -9,38 +8,11 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import com.freeink.app.FreeInkViewModel
 import com.freeink.app.UiState
-import com.freeink.app.cards.TextCardTemplate
 import kotlin.math.roundToInt
-
-@Composable
-internal fun NoteDialog(page: CanvasDocument, onDismiss: () -> Unit, apply: (Paper) -> Unit) {
-    var title by rememberSaveable { mutableStateOf(page.paper.title) }
-    var body by rememberSaveable { mutableStateOf(page.paper.body) }
-    var centered by rememberSaveable { mutableStateOf(page.paper.centered) }
-    val paper = page.paper.copy(title = title, body = body, centered = centered)
-    val example = remember(page, paper) { page.render(paper.render(page.board, null)) }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("${paper.template.label}便签") },
-        text = {
-            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Image(example.asImageBitmap(), "便签预览", Modifier.fillMaxWidth().height(146.dp))
-                OutlinedTextField(title, { title = it }, label = { Text("标题") }, singleLine = true)
-                OutlinedTextField(body, { body = it }, label = { Text("正文") }, minLines = 3, maxLines = 6)
-                if (paper.template != TextCardTemplate.STATUS) {
-                    Setting("居中对齐", centered) { centered = it }
-                }
-            }
-        },
-        confirmButton = { TextButton(onClick = { apply(paper) }) { Text("应用") } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
-    )
-}
 
 @Composable
 internal fun LetteringDialog(editor: CanvasEditor, position: IntOffset, onDismiss: () -> Unit) {

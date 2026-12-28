@@ -16,7 +16,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
-import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -32,11 +31,10 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -44,9 +42,10 @@ import com.freeink.app.AppScreen
 import com.freeink.app.FreeInkViewModel
 import com.freeink.app.UiState
 import com.freeink.app.UploadStatus
-import com.freeink.app.ble.BlePhase
 import com.freeink.app.cards.TextCardTemplate
+import com.freeink.app.ui.NoteDialog
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun CreationScreen(
     state: UiState,
@@ -59,9 +58,11 @@ internal fun CreationScreen(
     val page = editor.page
     val paper = page.paper
     val photoMode = paper.template == TextCardTemplate.PHOTO
-    val base = remember(page.board, paper, state.previewBitmap) {
-        paper.render(page.board, state.previewBitmap)
+    val measurer = rememberTextMeasurer()
+    val preview = remember(page.board, paper, state.previewBitmap, measurer) {
+        paper.preview(page.board, state.previewBitmap, measurer)
     }
+    val base = preview.bitmap
     // The frame passed to BLE has no guides, handles or other editor chrome.
     val frame = remember(page, base, editor.strokeRevision) { page.render(base) }
     var noteDialog by rememberSaveable { mutableStateOf(false) }
@@ -69,16 +70,15 @@ internal fun CreationScreen(
     var previewOnly by rememberSaveable { mutableStateOf(false) }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         viewModel.setExternalFlowActive(false)
-        uri?.let(viewModel::loadImage)
+        uri?.let { viewModel.loadImage(it, useAsBackground = true) }
     }
     val pickPhoto = {
         viewModel.setExternalFlowActive(true)
         picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
     }
     val ready = !photoMode || (!state.preparingPhoto && state.previewBitmap != null)
-    val connected = state.ble.phase == BlePhase.CONNECTED
-    val mismatch = state.canvasPalette.isEmpty()
     val palette = state.canvasPalette
+    val mismatch = palette.isEmpty()
     val toggleFull = { onFullScreen(!fullScreen) }
     val showPreview = { previewOnly = true }
     val addText = { p: IntOffset -> textAt = android.graphics.Point(p.x, p.y) }
@@ -133,35 +133,32 @@ internal fun CreationScreen(
                 }
             }
         }
-        else -> Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
-            Row(
-                Modifier.fillMaxWidth().heightIn(min = 60.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text("FreeInk", fontWeight = FontWeight.Bold, fontSize = 24.sp, letterSpacing = (-0.8).sp)
-                Spacer(Modifier.weight(1f))
-                TextButton(onClick = { viewModel.selectScreen(AppScreen.DEVICE) }) {
-                    Icon(if (connected) Icons.Default.BluetoothConnected else Icons.Default.Bluetooth, null, Modifier.size(18.dp))
-                    Text(if (connected) " 已连接" else " 连接设备")
-                }
-                Spacer(Modifier.width(4.dp))
-                Button(
-                    onClick = { viewModel.sendCanvas(frame) },
-                    enabled = state.canSendCanvas && ready,
-                    contentPadding = PaddingValues(horizontal = 16.dp),
-                ) {
-                    Icon(Icons.AutoMirrored.Filled.Send, null, Modifier.size(17.dp))
-                    Text(" 发送")
-                }
+        else -> Column(Modifier.fillMaxSize()) {
+            val warning = when {
+                mismatch -> "暂不支持此设备的分辨率或颜色格式"
+                state.ble.inBootloader -> "设备处于恢复模式，无法发送"
+                preview.hasOverflow -> "标题或正文超出画布，请调整字号或位置。"
+                else -> null
             }
-            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(bottom = 16.dp)) {
-                if (state.uploadActive) UploadStatus(state, viewModel)
-                if (mismatch || state.ble.inBootloader) {
-                    Text(
-                        if (mismatch) "暂不支持此设备的分辨率或颜色格式" else "设备处于恢复模式，无法发送",
-                        color = MaterialTheme.colorScheme.error,
-                    )
-                }
+            TopAppBar(
+                title = { Text("FreeInk") },
+                windowInsets = WindowInsets(0, 0, 0, 0),
+                actions = {
+                    Button(
+                        onClick = { viewModel.sendCanvas(frame) },
+                        enabled = state.canSendCanvas && ready && warning == null,
+                        modifier = Modifier.padding(end = 12.dp),
+                        contentPadding = PaddingValues(horizontal = 16.dp),
+                    ) {
+                        Icon(Icons.AutoMirrored.Filled.Send, null, Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("发送")
+                    }
+                },
+            )
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp)) {
+                if (state.uploadSource == AppScreen.CREATE.name) UploadStatus(state, viewModel)
+                if (warning != null) Text(warning, color = MaterialTheme.colorScheme.error)
                 Presets(editor, palette, state.previewBitmap, { noteDialog = true }, pickPhoto)
                 actions()
                 board()

@@ -4,11 +4,16 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import com.freeink.app.BoardType
+import com.freeink.app.cards.TextBoxPlacement
 import com.freeink.app.cards.TextCardRenderer
 import com.freeink.app.cards.TextCardTemplate
+import com.freeink.app.cards.placement
 import kotlin.math.ceil
 import kotlin.math.roundToInt
 
@@ -22,20 +27,28 @@ internal enum class Tool(val label: String) {
 
 internal data class Paper(
     val template: TextCardTemplate = TextCardTemplate.RED_HEADER,
-    val title: String = "",
-    val body: String = "",
-    val centered: Boolean = false,
+    val title: AnnotatedString = AnnotatedString(""),
+    val body: AnnotatedString = AnnotatedString(""),
+    val titlePlacement: TextBoxPlacement = template.placement(true),
+    val bodyPlacement: TextBoxPlacement = template.placement(false),
     val background: Ink = Ink.WHITE,
 ) {
-    fun render(board: BoardType, photo: Bitmap?): Bitmap {
+    fun withTemplate(value: TextCardTemplate): Paper = if (value == template) this else copy(
+        template = value,
+        titlePlacement = value.placement(true),
+        bodyPlacement = value.placement(false),
+    )
+
+    fun preview(board: BoardType, photo: Bitmap?, measurer: TextMeasurer): TextCardRenderer.Preview {
         val w = board.visibleWidth
         val h = board.visibleHeight
-        return when (template) {
+        val bitmap = when (template) {
             TextCardTemplate.PHOTO -> photo?.takeIf { it.width == w && it.height == h }
                 ?: blankBitmap(w, h).apply { eraseColor(Color.WHITE) }
             TextCardTemplate.SOLID -> blankBitmap(w, h).apply { eraseColor(background.argb) }
-            else -> TextCardRenderer.render(w, h, title, body, template, centered)
+            else -> return TextCardRenderer.render(board, template, title, body, titlePlacement, bodyPlacement, measurer)
         }
+        return TextCardRenderer.Preview(bitmap, Rect.Zero, Rect.Zero, hasOverflow = false)
     }
 }
 

@@ -68,10 +68,10 @@ internal fun Presets(
             val shape = RoundedCornerShape(10.dp)
             Column(
                 Modifier.weight(1f).clip(shape)
-                    .background(if (active) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainer)
+                    .background(if (active) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceVariant)
                     .selectable(active) {
                         if (option == TextCardTemplate.PHOTO && photo == null) pickPhoto()
-                        else editor.changePaper(paper.copy(template = option))
+                        else editor.changePaper(paper.withTemplate(option))
                     }.padding(vertical = 6.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
@@ -98,7 +98,7 @@ internal fun Presets(
                 }
                 Spacer(Modifier.height(4.dp))
                 Text(option.label, fontSize = 12.sp, lineHeight = 16.sp,
-                    color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface)
+                    color = if (active) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
     }
@@ -188,7 +188,7 @@ internal fun ToolRack(editor: CanvasEditor, palette: List<Ink>, editText: () -> 
     val tool = editor.tool
     val colors = MaterialTheme.colorScheme
     var widths by remember { mutableStateOf(false) }
-    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(colors.surfaceContainer).padding(4.dp)) {
+    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(colors.surfaceVariant).padding(4.dp)) {
         Tool.entries.forEach { choice ->
             val active = choice == tool
             val icon = when (choice) {

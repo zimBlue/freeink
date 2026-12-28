@@ -1,7 +1,16 @@
 package com.freeink.app.editor
 
 import android.graphics.Color
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextMeasurer
+import androidx.compose.ui.text.font.createFontFamilyResolver
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.IntOffset
+import androidx.test.platform.app.InstrumentationRegistry
+import com.freeink.app.cards.toEditor
+import com.freeink.app.cards.toCardText
 import androidx.compose.ui.unit.IntSize
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.freeink.app.BoardType
@@ -19,8 +28,12 @@ import org.junit.runner.RunWith
 class CanvasEditorTest {
     private val large = BoardType.ZKC42V
     private val small = BoardType.ZKC21V
+    private val measurer = TextMeasurer(
+        createFontFamilyResolver(InstrumentationRegistry.getInstrumentation().targetContext),
+        Density(1f), LayoutDirection.Ltr,
+    )
     private val paper = Paper(template = TextCardTemplate.SOLID)
-    private val base = paper.render(large, null)
+    private val base = paper.preview(large, null, measurer).bitmap
     private val editor = CanvasEditor(large).apply { changePaper(paper) }
 
     @Test
@@ -125,8 +138,8 @@ class CanvasEditorTest {
         for (board in BoardType.entries) {
             editor.setBoard(board)
             for (template in TextCardTemplate.entries) {
-                editor.changePaper(paper.copy(template = template, title = "标题", body = "第一行\n第二行"))
-                val output = editor.page.paper.render(board, null)
+                editor.changePaper(paper.withTemplate(template).copy(title = AnnotatedString("标题"), body = AnnotatedString("第一行\n第二行")))
+                val output = editor.page.paper.preview(board, null, measurer).bitmap
                 assertEquals(board.visibleWidth, output.width)
                 assertEquals(board.visibleHeight, output.height)
                 assertEquals("Ink", editor.page.elements.single().text)
@@ -137,9 +150,33 @@ class CanvasEditorTest {
     }
 
     @Test
+    fun richTextSurvivesEditingAndUndoAlongsideDrawings() {
+        val red = androidx.compose.ui.graphics.Color(Ink.RED.argb)
+        val text = AnnotatedString("Free\nInk", listOf(AnnotatedString.Range(SpanStyle(color = red), 5, 8)))
+        val reopened = text.toEditor().toCardText()
+        assertEquals(text.text, reopened.text)
+        assertTrue(reopened.spanStyles.any { it.item.color == red && it.start == 5 && it.end == 8 })
+        editor.changePaper(Paper(template = TextCardTemplate.SIMPLE, body = reopened))
+        editor.use(Tool.CIRCLE)
+        editor.begin(IntOffset(150, 160), base)
+        editor.finish()
+        editor.clear()
+        editor.undo()
+        assertEquals(reopened, editor.page.paper.body)
+        assertEquals(Tool.CIRCLE, editor.page.elements.single().kind)
+        val preview = editor.page.paper.preview(large, null, measurer)
+        assertFalse(preview.hasOverflow)
+        val merged = editor.page.render(preview.bitmap)
+        assertFalse(merged.sameAs(preview.bitmap))
+        val pixels = IntArray(merged.width * merged.height)
+        merged.getPixels(pixels, 0, merged.width, 0, 0, merged.width, merged.height)
+        assertTrue(pixels.contains(Ink.RED.argb))
+    }
+
+    @Test
     fun wireFormatUsesPanelOrientationAndPadsSixWhiteColumnsOnlyOnSmallBoard() {
         for (board in BoardType.entries) {
-            val source = paper.render(board, null)
+            val source = paper.preview(board, null, measurer).bitmap
             source.setPixel(5, 8, Color.BLACK)
             source.setPixel(board.visibleWidth - 1, board.visibleHeight - 1, Ink.RED.argb)
             val encoded = BwrQuantizer.forPanel(source, board)
