@@ -59,8 +59,8 @@ class FirmwareImage private constructor(
     }
 
     companion object {
-        private const val APP_ADDRESS = 0x434000L
-        private const val MAX_SIZE = 0x42000
+        internal const val APP_ADDRESS = 0x434000L
+        internal const val MAX_SIZE = 0x42000
         private const val IDENTITY_OFFSET = 0x100
         private const val IDENTITY_MAGIC = 0x50504146L
 

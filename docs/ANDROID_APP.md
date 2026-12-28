@@ -6,15 +6,16 @@ Android 客户端位于 `android/`，采用 Kotlin、Jetpack Compose Material 3 
 
 | 项目 | 当前值 |
 |---|---|
-| 源码版本 | v0.1.1（versionCode 15） |
-| 正式发布 APK | [v0.1.1](https://github.com/zxcirr/freeink/releases/tag/v0.1.1) |
+| 源码版本 | v0.1.2（versionCode 16） |
+| 正式发布 APK | [v0.1.2](https://github.com/zxcirr/freeink/releases/tag/v0.1.2) |
 | 应用包名 | `com.freeink.app` |
 | Android 版本 | minSdk 26 / targetSdk 35 |
 | 连接方式 | NFC 唤醒、BLE 自动扫描和手动选择 |
 | 图像功能 | 相册发图、实时三色预览、测试卡、清屏 |
 | 卡片功能 | 日历、文字便签、状态牌图片 |
 | 图像传输 | 带响应 DATA 分块写入、CRC32 校验、DONE 通知 |
-| 固件更新 | 从更多页选择本地 `*_app.bin`，支持逐块确认和高速 BLE OTA |
+| 固件更新 | 在线下载对应板型的镜像或选择本地 `*_app.bin`，支持逐块确认和高速 BLE OTA |
+| 应用更新 | 从 GitHub Release 或自建更新源下载 APK，由 Android 安装 |
 
 构建调试 APK。
 
@@ -95,11 +96,17 @@ Boot 的图片 INFO 返回有效尺寸及 `maxChunk=0`，App 据此显示恢复�
 
 ### 固件更新
 
-用户在「更多 → 固件更新」选择对应板型的本地 `*_app.bin`。App 检查镜像布局、板型和大小，并计算传输使用的 CRC32。更新期间暂停 App 的空闲和后台自动断开。
+用户在「更多 → 固件更新」下载对应板型的新镜像，也可通过「选本地固件」导入 `*_app.bin`。在线更新会按清单校验文件及板型，用户确认后开始写入。更新期间暂停 App 的空闲和后台自动断开。
 
 发送 ENTER_BOOT 后等待断开，重新扫描同一个 BLE 地址并查询 FW_INFO。Boot 支持高速 OTA 时使用 DFU_BEGIN_FAST、DATA 无响应写入和 DFU_FLUSH，以每个窗口的实际 Flash 确认 offset 推进。否则使用 DFU_BEGIN 和 DFU_DATA。
 
 所有窗口传输完成后发送 DFU_END，等待约 6 秒的重启缓冲和 5 秒 App 启动缓冲，重新连接并查询 mode、versionCode 和启动确认标志。重启导致 GATT 提前断开时，应通过重新连接查询确认结果。
+
+### 应用更新
+
+「更多 → 应用更新 → 检查更新」使用 GitHub [最新 Release API](https://api.github.com/repos/zxcirr/freeink/releases/latest)，读取版本标签和 APK 附件。APK 需使用 `com.freeink.app` 包名及更高的 `versionCode`。下载后点击「安装更新」，由 Android 安装程序检查签名并确认安装。
+
+应用和固件可分别配置更新地址和恢复默认地址。自建应用更新源提供 HTTPS JSON 清单，包含 `schemaVersion`（`1`）、`version`（显示版本）、`versionCode`（数值版本）、`url`（APK 的相对或完整 HTTPS 地址）、`size`（字节数）及 `sha256`（64 位十六进制摘要）。
 
 ## 5. 图像处理与卡片
 

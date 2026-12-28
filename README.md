@@ -23,7 +23,8 @@ ZKTEC 电子价签（OM6626 主控）的自制固件、Android App 和 Python �
 - **在线日历与中文天气**：农历、黄历宜忌、节气与节假日优先在线获取，失败自动回退本地农历库；天气在线获取并显示中文。
 - **状态牌图片**：更多页采用“小按钮流式布局 → 单个预览区 → 上传/取消按钮组”的布局，内置「上班了」「下班了」「去拉屎了」三套 4.2"（400×300）与 2.1"（250×122）独立排版设计，以及图片状态牌「工作中」（4.2"）、「上厕所中」（2.1"）、「吃饭中」（2.1"）；图片素材集中在 `StatusImageCatalog`，后续新增只需加入资源并追加一条目录项。
 - **发送进度与省电**：发送显示进度条和取消按钮；App 退到后台约 3 秒自动断开，前台连接后 2 分钟无操作也会自动断开蓝牙，让墨水屏尽快休眠。
-- **蓝牙固件更新**。连接设备后，在「更多 → 固件更新」选择对应板型的 `*_app.bin`，确认后可查看写入和重启进度。
+- **蓝牙固件更新**。连接设备后，在「更多 → 固件更新」下载对应板型的新固件。也可选择本地 `*_app.bin` 或更换更新地址。
+- **应用更新**。在「更多 → 应用更新」检查 GitHub Release 并下载 APK，通过 Android 系统安装。
 
 <table>
   <tr>
@@ -50,7 +51,7 @@ cd android
 
 产物位于 `android/app/build/outputs/apk/debug/app-debug.apk`。
 
-当前 Android 版本为 **v0.1.1**，配套固件版本为 **v0.2.3**。[GitHub Releases](https://github.com/zxcirr/freeink/releases/tag/v0.1.1)
+当前 Android 版本为 **v0.1.2**，配套固件版本为 **v0.2.4**。[GitHub Releases](https://github.com/zxcirr/freeink/releases/tag/v0.1.2)
 
 ## 怎么用
 
@@ -65,7 +66,7 @@ pip install -r host/requirements.txt
 ### 2. 获取或编译固件
 
 固件采用独立 Bootloader + 单 App 布局，支持重启到 Bootloader 后通过 BLE 更新 App。
-当前固件版本为 **v0.2.3**，支持高速 OTA 和图片传输。固件及下载清单位于 [firmware/releases/](firmware/releases/)。首次 J-Link 安装使用对应板型的
+当前固件版本为 **v0.2.4**，支持高速 OTA 和图片传输。固件及下载清单位于 [firmware/releases/](firmware/releases/)。首次 J-Link 安装使用对应板型的
 `*_install.bin`，之后蓝牙 OTA 使用 `latest.json` 中的 App 镜像。
 
 SDK 子集已经放在 `sdk/` 里，不用另外下载。工具链用 [ARM GNU Toolchain](https://developer.arm.com/downloads/-/arm-gnu-toolchain-downloads)（xPack 12.3.1 或官方 14.2 均可，Debian 仓库自带的旧版 GCC 14 链接会报错）。

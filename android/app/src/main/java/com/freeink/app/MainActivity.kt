@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.Activity
 import android.app.Application
 import android.bluetooth.BluetoothAdapter
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
@@ -13,6 +14,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.provider.OpenableColumns
+import android.provider.Settings
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -102,6 +104,11 @@ import com.freeink.app.image.TestCardGenerator
 import com.freeink.app.nfc.NfcManager
 import com.freeink.app.nfc.NfcTagContract
 import com.freeink.app.ui.MoreScreen
+import com.freeink.app.update.AppUpdates
+import com.freeink.app.update.DownloadedApp
+import com.freeink.app.update.UpdateDownloads
+import com.freeink.app.update.UpdateSource
+import com.freeink.app.update.UpdateSources
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -117,6 +124,8 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONException
+import java.io.IOException
 import java.time.LocalDate
 
 enum class AppScreen {
@@ -153,11 +162,19 @@ data class FirmwareUpdateState(
     val address: String? = null,
     val deviceName: String? = null,
     val selection: FirmwareSelection? = null,
+    val downloadPercent: Int? = null,
     val written: Int = 0,
     val message: String? = null,
 ) {
     val active: Boolean get() = phase != FirmwareUpdatePhase.IDLE
 }
+
+data class AppUpdateState(
+    val checking: Boolean = false,
+    val downloadPercent: Int? = null,
+    val downloaded: DownloadedApp? = null,
+    val message: String? = null,
+)
 
 enum class BoardType(
     val label: String,
@@ -207,16 +224,30 @@ data class UiState(
     val uploadActive: Boolean = false,
     val clearing: Boolean = false,
     val firmwareUpdate: FirmwareUpdateState = FirmwareUpdateState(),
+    val firmwareSource: String = UpdateSource.FIRMWARE.defaultUrl,
+    val appUpdate: AppUpdateState = AppUpdateState(),
+    val appSource: String = UpdateSource.APP.defaultUrl,
 ) {
     val deviceAvailable: Boolean
         get() = ble.phase == BlePhase.CONNECTED && !connectionBusy && !uploadActive &&
             !clearing && !firmwareUpdate.active && nfcAction == NfcAction.NONE
 
     val displayAvailable: Boolean get() = deviceAvailable && !ble.inBootloader
+
+    val canBeginFirmwareUpdate: Boolean get() = deviceAvailable && !appUpdate.checking
+
+    val canInstallAppUpdate: Boolean
+        get() = !firmwareUpdate.active && !uploadActive && !clearing && !connectionBusy
 }
 
 class FreeInkViewModel(application: Application) : AndroidViewModel(application) {
-    private val _state = MutableStateFlow(UiState())
+    private val updateSources = UpdateSources(application)
+    private val _state = MutableStateFlow(
+        UiState(
+            firmwareSource = updateSources.url(UpdateSource.FIRMWARE),
+            appSource = updateSources.url(UpdateSource.APP),
+        ),
+    )
     val state: StateFlow<UiState> = _state.asStateFlow()
 
     val ble = FreeInkBleManager(application)
@@ -672,22 +703,63 @@ class FreeInkViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun beginFirmwareSelection(): Boolean {
-        if (!_state.value.deviceAvailable) return false
+    fun beginFirmwareSelection(): Boolean = beginFirmwareUpdate(FirmwareUpdatePhase.PICKING) != null
+
+    private fun beginFirmwareUpdate(
+        phase: FirmwareUpdatePhase,
+        message: String? = null,
+    ): FirmwareUpdateState? {
+        if (!_state.value.canBeginFirmwareUpdate) return null
         val target = ble.state.value
-        val address = target.address ?: return false
+        if (target.phase != BlePhase.CONNECTED) return null
+        val address = target.address ?: return null
         backgroundDisconnectJob?.cancel()
         idleDisconnectJob?.cancel()
-        _state.update {
-            it.copy(
-                firmwareUpdate = FirmwareUpdateState(
-                    phase = FirmwareUpdatePhase.PICKING,
-                    address = address,
-                    deviceName = target.name ?: address,
-                ),
-            )
+        val update = FirmwareUpdateState(
+            phase = phase,
+            address = address,
+            deviceName = target.name ?: address,
+            message = message,
+        )
+        _state.update { it.copy(firmwareUpdate = update) }
+        return update
+    }
+
+    fun checkFirmwareUpdate() {
+        val update = beginFirmwareUpdate(FirmwareUpdatePhase.CHECKING, "正在检查固件…") ?: return
+        val address = checkNotNull(update.address)
+        val source = _state.value.firmwareSource
+        viewModelScope.launch {
+            try {
+                val device = ble.firmwareInfo(address)
+                val release = withContext(Dispatchers.IO) { UpdateDownloads.firmwareRelease(source, device.boardId) }
+                if (!device.inBootloader && release.versionCode <= device.versionCode) {
+                    val message = if (release.versionCode == device.versionCode) {
+                        "当前已是最新固件（${release.version}）。"
+                    } else {
+                        "当前固件版本号 ${device.versionCode}，高于来源版本号 ${release.versionCode}。"
+                    }
+                    finishFirmwareUpdate(message)
+                    return@launch
+                }
+                check(release.asset.size <= device.maxImageSize) { "固件超过设备允许的大小" }
+                val label = "在线固件 ${release.version}"
+                _state.update {
+                    it.copy(firmwareUpdate = update.copy(message = "正在下载固件…", downloadPercent = 0))
+                }
+                val image = withContext(Dispatchers.IO) {
+                    UpdateDownloads.downloadFirmware(release) { percent ->
+                        _state.update { it.copy(firmwareUpdate = it.firmwareUpdate.copy(downloadPercent = percent)) }
+                    }
+                }
+                image.checkFor(device)
+                confirmFirmwareUpdate(update, FirmwareSelection(label, image, device.versionCode))
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                finishFirmwareUpdate(onlineUpdateError(error))
+            }
         }
-        return true
     }
 
     fun onFirmwareDocumentSelected(uri: Uri?) {
@@ -717,19 +789,25 @@ class FreeInkViewModel(application: Application) : AndroidViewModel(application)
                     name to image
                 }
                 image.checkFor(device)
-                _state.update {
-                    it.copy(
-                        firmwareUpdate = update.copy(
-                            phase = FirmwareUpdatePhase.CONFIRMING,
-                            selection = FirmwareSelection(name, image, device.versionCode),
-                        ),
-                    )
-                }
+                confirmFirmwareUpdate(update, FirmwareSelection(name, image, device.versionCode))
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
                 finishFirmwareUpdate(error.message ?: "无法读取固件")
             }
+        }
+    }
+
+    private fun confirmFirmwareUpdate(update: FirmwareUpdateState, selection: FirmwareSelection) {
+        _state.update {
+            it.copy(
+                firmwareUpdate = update.copy(
+                    phase = FirmwareUpdatePhase.CONFIRMING,
+                    selection = selection,
+                    downloadPercent = null,
+                    message = null,
+                ),
+            )
         }
     }
 
@@ -770,6 +848,103 @@ class FreeInkViewModel(application: Application) : AndroidViewModel(application)
         _state.update { it.copy(firmwareUpdate = FirmwareUpdateState(message = message)) }
         lastActivityAt = SystemClock.elapsedRealtime()
         if (hostResumed) armIdleDisconnect() else onHostStop()
+    }
+
+    fun saveUpdateSource(source: UpdateSource, url: String): String? {
+        val validated = try {
+            updateSources.save(source, url)
+        } catch (error: IllegalArgumentException) {
+            return error.message ?: "更新地址无效"
+        }
+        applyUpdateSource(source, validated)
+        return null
+    }
+
+    fun restoreUpdateSource(source: UpdateSource) {
+        updateSources.reset(source)
+        applyUpdateSource(source, source.defaultUrl)
+    }
+
+    private fun applyUpdateSource(source: UpdateSource, url: String) {
+        _state.update {
+            when (source) {
+                UpdateSource.FIRMWARE -> if (it.firmwareSource == url) it else it.copy(
+                    firmwareSource = url,
+                    firmwareUpdate = it.firmwareUpdate.copy(message = null),
+                )
+                UpdateSource.APP -> if (it.appSource == url) it else it.copy(
+                    appSource = url,
+                    appUpdate = AppUpdateState(),
+                )
+            }
+        }
+    }
+
+    fun checkAppUpdate() {
+        val current = _state.value
+        if (current.firmwareUpdate.active || current.appUpdate.checking) return
+        _state.update { it.copy(appUpdate = AppUpdateState(checking = true, message = "正在检查应用更新…")) }
+        viewModelScope.launch {
+            try {
+                val release = withContext(Dispatchers.IO) { UpdateDownloads.appRelease(current.appSource) }
+                val downloaded = if (release.isNewerThan(BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE.toLong())) {
+                    _state.update {
+                        it.copy(appUpdate = it.appUpdate.copy(message = "正在下载应用…", downloadPercent = 0))
+                    }
+                    withContext(Dispatchers.IO) {
+                        AppUpdates.download(getApplication(), release) { percent ->
+                            _state.update { it.copy(appUpdate = it.appUpdate.copy(downloadPercent = percent)) }
+                        }
+                    }
+                } else {
+                    null
+                }
+                val message = if (downloaded != null) {
+                    "已下载 FreeInk ${downloaded.version}。"
+                } else {
+                    "当前已是最新应用版本。"
+                }
+                _state.update { it.copy(appUpdate = AppUpdateState(downloaded = downloaded, message = message)) }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                _state.update { it.copy(appUpdate = AppUpdateState(message = onlineUpdateError(error))) }
+            }
+        }
+    }
+
+    fun installDownloadedApp(activity: Activity, requestPermission: ((Intent) -> Unit)? = null) {
+        val current = _state.value
+        if (!current.canInstallAppUpdate) return
+        val downloaded = current.appUpdate.downloaded ?: return
+        if (!downloaded.file.isFile) {
+            _state.update { it.copy(appUpdate = AppUpdateState(message = "安装包已被清理，请重新检查更新。")) }
+            return
+        }
+        try {
+            if (activity.packageManager.canRequestPackageInstalls()) {
+                activity.startActivity(AppUpdates.installIntent(activity, downloaded))
+            } else if (requestPermission != null) {
+                requestPermission(
+                    Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${activity.packageName}")),
+                )
+            } else {
+                showAppUpdateMessage("允许 FreeInk 安装应用后，即可继续。")
+            }
+        } catch (_: ActivityNotFoundException) {
+            showAppUpdateMessage("系统安装程序不可用。")
+        } catch (error: Exception) {
+            showAppUpdateMessage(error.message ?: "无法打开应用安装程序")
+        }
+    }
+
+    private fun showAppUpdateMessage(message: String) =
+        _state.update { it.copy(appUpdate = it.appUpdate.copy(message = message)) }
+
+    private fun onlineUpdateError(error: Exception): String = when (error) {
+        is JSONException -> "更新清单格式不正确，请检查更新地址。"
+        is IOException -> "无法获取更新文件，请检查网络和更新地址。"
+        else -> error.message ?: "无法获取更新"
     }
 
     fun abort() {
