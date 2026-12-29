@@ -81,6 +81,19 @@ internal data class Element(
         return dx >= -slop && dy >= -slop && dx < size.width + slop && dy < size.height + slop
     }
 
+    // A space or the hole of an O belongs to the layer below the text.
+    fun coversGlyph(point: IntOffset): Boolean {
+        val sample = blankBitmap(1, 1)
+        return try {
+            val canvas = Canvas(sample)
+            canvas.translate(-point.x.toFloat(), -point.y.toFloat())
+            draw(canvas)
+            sample.getPixel(0, 0) != Color.TRANSPARENT
+        } finally {
+            sample.recycle()
+        }
+    }
+
     fun draw(canvas: Canvas) {
         val x = origin.x.toFloat()
         val y = origin.y.toFloat()
@@ -131,11 +144,11 @@ internal data class CanvasDocument(
     val ink: Bitmap? = null,
     val elements: List<Element> = emptyList(),
 ) {
-    fun render(base: Bitmap, includeElements: Boolean = true): Bitmap {
+    fun render(base: Bitmap): Bitmap {
         val output = base.copy(Bitmap.Config.ARGB_8888, true)
         val canvas = Canvas(output)
         ink?.let { canvas.drawBitmap(it, 0f, 0f, null) }
-        if (includeElements) elements.forEach { it.draw(canvas) }
+        elements.forEach { it.draw(canvas) }
         return output
     }
 
@@ -178,16 +191,22 @@ internal data class CanvasDocument(
 
     fun fillAt(base: Bitmap, point: IntOffset, color: Ink): CanvasDocument {
         // Filling a shape belongs to that shape, so dragging it never leaves its fill behind.
-        val index = elements.indexOfLast { it.contains(point) }
+        val index = elements.indexOfLast { it.contains(point) && (it.kind != Tool.TEXT || it.coversGlyph(point)) }
         if (index >= 0) {
             val item = elements[index]
             return replace(index, if (item.kind == Tool.TEXT) item.copy(color = color) else item.copy(fill = color))
         }
-        val source = render(base, includeElements = false)
-        val width = source.width
-        val height = source.height
+        // Connectivity follows visible pixels, including glyphs and shape outlines.
+        // Only the reached pixels are written to ink. Objects stay independently editable.
+        val width = base.width
+        val height = base.height
         val pixels = IntArray(width * height)
-        source.getPixels(pixels, 0, width, 0, 0, width, height)
+        val source = render(base)
+        try {
+            source.getPixels(pixels, 0, width, 0, 0, width, height)
+        } finally {
+            source.recycle()
+        }
         val start = point.y * width + point.x
         if (pixels[start] == color.argb) return this
         val layer = writableInk()

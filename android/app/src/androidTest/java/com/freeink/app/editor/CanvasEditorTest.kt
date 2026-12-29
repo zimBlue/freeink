@@ -108,6 +108,55 @@ class CanvasEditorTest {
     }
 
     @Test
+    fun exteriorFillStopsAtRedRectangleAndCircleEvenWithMatchingPaint() {
+        for (shape in listOf(Tool.RECT, Tool.CIRCLE)) {
+            val editor = CanvasEditor(large)
+            editor.choose(Ink.RED)
+            editor.use(shape)
+            editor.begin(IntOffset(50, 50), base)
+            editor.drag(IntOffset(150, 150))
+            editor.finish()
+            val outline = editor.page
+            editor.use(Tool.FILL)
+            editor.begin(IntOffset.Zero, base)
+            editor.finish()
+
+            val filled = editor.page
+            val frame = filled.render(base)
+            assertEquals(shape.name, Ink.RED.argb, frame.getPixel(20, 100))
+            assertEquals(shape.name, Color.WHITE, frame.getPixel(100, 100))
+            assertEquals(Color.TRANSPARENT, filled.ink!!.getPixel(100, 100))
+            assertEquals(outline.elements, filled.elements)
+            editor.undo()
+            assertSame(outline, editor.page)
+            editor.redo()
+            assertSame(filled, editor.page)
+        }
+    }
+
+    @Test
+    fun exteriorFillRespectsTheActualGlyphRatherThanItsBoundingBox() {
+        val letter = Element.label("O", IntOffset(60, 30), Ink.BLACK, 80)
+        val page = CanvasDocument(large, elements = listOf(letter))
+        val hole = letter.origin + IntOffset(letter.size.width / 2, letter.size.height / 2)
+        val filled = page.fillAt(base, IntOffset.Zero, Ink.RED)
+        val frame = filled.render(base)
+        assertEquals(Color.WHITE, frame.getPixel(hole.x, hole.y))
+        assertEquals(Ink.RED.argb, frame.getPixel(letter.origin.x, letter.origin.y))
+        assertEquals(Color.TRANSPARENT, filled.ink!!.getPixel(hole.x, hole.y))
+
+        val inside = page.fillAt(base, hole, Ink.RED)
+        assertEquals(page.elements, inside.elements)
+        assertEquals(Ink.RED.argb, inside.render(base).getPixel(hole.x, hole.y))
+        assertEquals(Color.TRANSPARENT, inside.ink!!.getPixel(0, 0))
+
+        val glyphX = (letter.origin.x until hole.x).first { frame.getPixel(it, hole.y) == Color.BLACK }
+        val recolored = page.fillAt(base, IntOffset(glyphX, hole.y), Ink.RED)
+        assertEquals(Ink.RED, recolored.elements.single().color)
+        assertNull(recolored.ink)
+    }
+
+    @Test
     fun filledObjectMovesWithItsContentsAndCanBeNudgedAndDeleted() {
         editor.use(Tool.RECT)
         editor.begin(IntOffset(10, 10), base)
