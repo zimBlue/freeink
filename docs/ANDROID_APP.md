@@ -6,13 +6,13 @@ Android 客户端位于 `android/`，采用 Kotlin、Jetpack Compose Material 3 
 
 | 项目 | 当前值 |
 |---|---|
-| 源码版本 | v0.1.2（versionCode 16） |
-| 正式发布 APK | [v0.1.2](https://github.com/zxcirr/freeink/releases/tag/v0.1.2) |
+| 源码版本 | v0.1.3（versionCode 17） |
+| 正式发布 APK | [v0.1.3](https://github.com/zxcirr/freeink/releases/tag/v0.1.3) |
 | 应用包名 | `com.freeink.app` |
 | Android 版本 | minSdk 26 / targetSdk 35 |
 | 连接方式 | NFC 唤醒、BLE 自动扫描和手动选择 |
-| 图像功能 | 创作画布、相册三色预览、全屏展示、测试卡、清屏 |
-| 卡片功能 | 日历、文字便签、状态牌图片 |
+| 图像功能 | 创作画布、相册发图、实时三色预览、全屏展示、测试卡、清屏 |
+| 卡片功能 | 日历、富文本便签、状态牌图片 |
 | 图像传输 | 带响应 DATA 分块写入、CRC32 校验、DONE 通知 |
 | 固件更新 | 在线下载对应板型的镜像或选择本地 `*_app.bin`，支持逐块确认和高速 BLE OTA |
 | 应用更新 | 从 GitHub Release 或自建更新源下载 APK，由 Android 安装 |

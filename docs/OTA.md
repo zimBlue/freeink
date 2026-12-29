@@ -1,6 +1,6 @@
 # Boot + App 蓝牙固件更新
 
-当前固件版本为 v0.2.4，采用独立的 Bootloader 和一个 App 镜像。正常启动时 Boot 校验 App 后直接跳转。客户端请求升级时，App 持久化升级标记并重启到 Boot，后续 BLE 传输和 Flash 擦写均由 Boot 处理。
+当前固件版本为 v0.2.5，采用独立的 Bootloader 和一个 App 镜像。正常启动时 Boot 校验 App 后直接跳转。客户端请求升级时，App 持久化升级标记并重启到 Boot，后续 BLE 传输和 Flash 擦写均由 Boot 处理。
 
 Boot 支持逐块确认及高速窗口传输，擦除、写入和 DMA 回读均由 SDK 临界区保护。Boot 恢复模式独立初始化 DCDC 和 32 kHz RC 时钟。首次安装或更新 Bootloader 使用对应板型的完整 J-Link 组合包。BLE OTA 更新 App 镜像。
 
