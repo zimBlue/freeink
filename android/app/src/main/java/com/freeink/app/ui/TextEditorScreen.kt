@@ -1,7 +1,7 @@
 package com.freeink.app.ui
 
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.Image
+import android.graphics.Paint
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -49,11 +49,11 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
@@ -74,6 +74,8 @@ import com.freeink.app.cards.toEditor
 import com.freeink.app.editor.CanvasDocument
 import com.freeink.app.editor.Ink
 import com.freeink.app.editor.Paper
+import com.freeink.app.editor.drawDocument
+import com.freeink.app.editor.preview
 import com.mohamedrejeb.richeditor.model.RichTextState
 import com.mohamedrejeb.richeditor.ui.material3.OutlinedRichTextEditor
 import kotlin.math.roundToInt
@@ -123,9 +125,8 @@ private fun TextEditor(page: CanvasDocument, onDismiss: () -> Unit, apply: (Pape
         bodyPlacement = bodyBox,
     )
     val measurer = rememberTextMeasurer()
-    val preview = remember(page, updated, measurer) {
-        val result = updated.preview(board, null, measurer)
-        result.copy(bitmap = page.render(result.bitmap))
+    val preview = remember(board, updated, measurer) {
+        updated.preview(board, null, measurer)
     }
     val updatePlacement: (TextBoxPlacement) -> Unit = {
         if (editingTitle) titleBox = it.constrained() else bodyBox = it.constrained()
@@ -150,7 +151,7 @@ private fun TextEditor(page: CanvasDocument, onDismiss: () -> Unit, apply: (Pape
                 contentAlignment = Alignment.Center,
             ) {
                 NotePreview(
-                    board, preview, placement, editingTitle, moving, updatePlacement,
+                    page, preview, placement, editingTitle, moving, updatePlacement,
                     modifier = Modifier.widthIn(max = heightLimit * (board.visibleWidth.toFloat() / board.visibleHeight)),
                 )
             }
@@ -260,7 +261,7 @@ private fun RichTextState.format(style: SpanStyle, range: TextRange = selection)
 
 @Composable
 private fun NotePreview(
-    board: BoardType,
+    page: CanvasDocument,
     preview: TextCardRenderer.Preview,
     placement: TextBoxPlacement,
     editingTitle: Boolean,
@@ -268,6 +269,7 @@ private fun NotePreview(
     onPlacement: (TextBoxPlacement) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val board = page.board
     val currentBox by androidx.compose.runtime.rememberUpdatedState(placement)
     val outline = MaterialTheme.colorScheme.outline
     val guideColor = MaterialTheme.colorScheme.primary
@@ -278,12 +280,10 @@ private fun NotePreview(
             .border(1.dp, outline)
             .clipToBounds(),
     ) {
-        Image(
-            bitmap = preview.bitmap.asImageBitmap(),
-            contentDescription = "便签上屏预览",
-            modifier = Modifier.matchParentSize(),
-            contentScale = ContentScale.FillBounds,
-        )
+        val paint = remember { Paint() }
+        Canvas(Modifier.matchParentSize().semantics { contentDescription = "便签上屏预览" }) {
+            drawDocument(page, preview.bitmap, paint)
+        }
         if (moving) {
             val bounds = if (editingTitle) preview.titleBounds else preview.bodyBounds
             Canvas(

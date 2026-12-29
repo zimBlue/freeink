@@ -6,21 +6,26 @@ import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.font.createFontFamilyResolver
 import androidx.compose.ui.unit.Density
-import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.IntOffset
-import androidx.test.platform.app.InstrumentationRegistry
-import com.freeink.app.cards.toEditor
-import com.freeink.app.cards.toCardText
 import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
 import com.freeink.app.BoardType
 import com.freeink.app.UiState
 import com.freeink.app.ble.BlePhase
 import com.freeink.app.ble.BleState
 import com.freeink.app.ble.FreeInkProtocol
 import com.freeink.app.cards.TextCardTemplate
+import com.freeink.app.cards.toCardText
+import com.freeink.app.cards.toEditor
 import com.freeink.app.image.BwrQuantizer
-import org.junit.Assert.*
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 
@@ -34,10 +39,10 @@ class CanvasEditorTest {
     )
     private val paper = Paper(template = TextCardTemplate.SOLID)
     private val base = paper.preview(large, null, measurer).bitmap
-    private val editor = CanvasEditor(large)
 
     @Test
     fun newCanvasIsBlankAndClearingKeepsTheBackgroundAndCanBeUndone() {
+        val editor = CanvasEditor(large)
         assertFalse(editor.canClear)
         assertFalse(editor.canUndo)
         val document = editor.page
@@ -75,15 +80,41 @@ class CanvasEditorTest {
     }
 
     @Test
-    fun floodDoesNotWrapRowsOrCrossDiagonalCorners() {
-        val source = intArrayOf(0, 0, 1, 1, 0, 1, 0, 1, 0)
-        val result = IntArray(9)
-        floodFill(source, result, 3, 2, 2)
-        assertArrayEquals(intArrayOf(0, 0, 2, 0, 0, 2, 0, 0, 0), result)
+    fun longStrokesReuseTheSameInkAndDoNotMutateEarlierSnapshots() {
+        val editor = CanvasEditor(large)
+        editor.use(Tool.PEN)
+        editor.begin(IntOffset.Zero, base)
+        val stroke = editor.page
+        for (x in 1 until large.visibleWidth) {
+            editor.drag(IntOffset(x, 4))
+            assertSame(stroke, editor.page)
+            assertSame(stroke.ink, editor.page.ink)
+        }
+        editor.finish()
+        editor.begin(IntOffset(200, 150), base)
+        assertNotSame(stroke.ink, editor.page.ink)
+        editor.finish()
+        assertEquals(Color.TRANSPARENT, stroke.ink!!.getPixel(200, 150))
+        editor.undo()
+        assertSame(stroke, editor.page)
+    }
+
+    @Test
+    fun paperUsesOnlyPanelSizedPhotosAndClearingPreservesLayout() {
+        val solid = Paper(background = Ink.RED)
+        val bitmap = solid.preview(large, null, measurer).bitmap
+        assertEquals(Ink.RED.argb, bitmap.getPixel(399, 299))
+        val photo = solid.withTemplate(TextCardTemplate.PHOTO)
+        assertSame(bitmap, photo.preview(large, bitmap, measurer).bitmap)
+        assertEquals(Color.WHITE, photo.preview(small, bitmap, measurer).bitmap.getPixel(0, 0))
+        val note = solid.withTemplate(TextCardTemplate.RED_HEADER).copy(title = AnnotatedString("Ink"))
+        val custom = note.copy(titlePlacement = note.titlePlacement.copy(left = 0.03f))
+        assertEquals(custom.copy(title = AnnotatedString("")), custom.cleared())
     }
 
     @Test
     fun penAndFillAreSeparateUndoStepsAndCancellationRestoresThePreviousBitmap() {
+        val editor = CanvasEditor(large)
         editor.use(Tool.PEN)
         editor.weight = 1
         editor.begin(IntOffset(100, 0), base)
@@ -158,6 +189,7 @@ class CanvasEditorTest {
 
     @Test
     fun filledObjectMovesWithItsContentsAndCanBeNudgedAndDeleted() {
+        val editor = CanvasEditor(large)
         editor.use(Tool.RECT)
         editor.begin(IntOffset(10, 10), base)
         editor.drag(IntOffset(40, 30))
@@ -185,6 +217,7 @@ class CanvasEditorTest {
 
     @Test
     fun largeCircleAndTextStayInBoundsWhenChangingBoard() {
+        val editor = CanvasEditor(large)
         editor.use(Tool.CIRCLE)
         editor.begin(IntOffset.Zero, base)
         editor.drag(IntOffset(399, 299))
@@ -205,6 +238,7 @@ class CanvasEditorTest {
 
     @Test
     fun templatesRetainNoteAndObjectsAndDrawVisibleBoardSize() {
+        val editor = CanvasEditor(large)
         editor.putText(Element.label("Ink", IntOffset(30, 20), Ink.BLACK, 16))
         for (board in BoardType.entries) {
             editor.setBoard(board)
@@ -222,6 +256,7 @@ class CanvasEditorTest {
 
     @Test
     fun richTextSurvivesEditingAndUndoAlongsideDrawings() {
+        val editor = CanvasEditor(large)
         val red = androidx.compose.ui.graphics.Color(Ink.RED.argb)
         val text = AnnotatedString("Free\nInk", listOf(AnnotatedString.Range(SpanStyle(color = red), 5, 8)))
         val reopened = text.toEditor().toCardText()

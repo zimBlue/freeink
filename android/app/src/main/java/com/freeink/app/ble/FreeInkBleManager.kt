@@ -64,7 +64,7 @@ data class BleDeviceCandidate(
     val rssi: Int,
 )
 
-class FreeInkBleManager(context: Context) {
+open class FreeInkBleManager(context: Context) {
     private data class DiscoveredDevice(
         val device: BluetoothDevice,
         val candidate: BleDeviceCandidate,
@@ -80,7 +80,7 @@ class FreeInkBleManager(context: Context) {
     private val pendingEvents = ArrayDeque<FreeInkProtocol.Reply>()
 
     private val _state = MutableStateFlow(BleState())
-    val state: StateFlow<BleState> = _state.asStateFlow()
+    open val state: StateFlow<BleState> = _state.asStateFlow()
 
     private val _uploadProgress = MutableStateFlow(UploadProgress())
     val uploadProgress: StateFlow<UploadProgress> = _uploadProgress.asStateFlow()
@@ -449,7 +449,7 @@ class FreeInkBleManager(context: Context) {
         }
     }
 
-    suspend fun upload(
+    open suspend fun upload(
         payload: ByteArray,
         onProgress: (UploadProgress) -> Unit = {},
     ) {

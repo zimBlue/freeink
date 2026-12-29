@@ -101,15 +101,17 @@ import com.freeink.app.cards.TextCardTemplate
 import com.freeink.app.cards.WeatherClient
 import com.freeink.app.data.SavedTag
 import com.freeink.app.data.TagStore
+import com.freeink.app.editor.CanvasDocument
 import com.freeink.app.editor.CanvasEditor
-import com.freeink.app.editor.CreationScreen
 import com.freeink.app.editor.Ink
-import com.freeink.app.editor.PhotoOptions
+import com.freeink.app.editor.render
 import com.freeink.app.image.BwrQuantizer
 import com.freeink.app.image.TestCardGenerator
 import com.freeink.app.nfc.NfcManager
 import com.freeink.app.nfc.NfcTagContract
+import com.freeink.app.ui.CreationScreen
 import com.freeink.app.ui.MoreScreen
+import com.freeink.app.ui.PhotoOptions
 import com.freeink.app.update.AppUpdates
 import com.freeink.app.update.DownloadedApp
 import com.freeink.app.update.UpdateDownloads
@@ -259,7 +261,12 @@ data class UiState(
         get() = !firmwareUpdate.active && !uploadActive && !clearing && !connectionBusy
 }
 
-class FreeInkViewModel(application: Application) : AndroidViewModel(application) {
+class FreeInkViewModel internal constructor(
+    application: Application,
+    val ble: FreeInkBleManager,
+) : AndroidViewModel(application) {
+    constructor(application: Application) : this(application, FreeInkBleManager(application))
+
     private val updateSources = UpdateSources(application)
     private val _state = MutableStateFlow(
         UiState(
@@ -270,7 +277,6 @@ class FreeInkViewModel(application: Application) : AndroidViewModel(application)
     val state: StateFlow<UiState> = _state.asStateFlow()
 
     internal val editor = CanvasEditor(_state.value.board)
-    val ble = FreeInkBleManager(application)
     val nfc = NfcManager(application)
     private val tagStore = TagStore(application)
     private var nfcReaderRequest = 0
@@ -287,6 +293,7 @@ class FreeInkViewModel(application: Application) : AndroidViewModel(application)
     private var hostResumed = true
 
     companion object {
+        private const val MAX_PHOTO_EDGE_PX = 2048
         private const val IDLE_DISCONNECT_MS = 120_000L
         private const val BACKGROUND_DISCONNECT_MS = 60_000L
         private const val NFC_RELEASE_DELAY_MS = 700L
@@ -1028,7 +1035,7 @@ class FreeInkViewModel(application: Application) : AndroidViewModel(application)
                     val options = BitmapFactory.Options().apply { inJustDecodeBounds = true; inSampleSize = 1 }
                     resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, options) }
                     options.inJustDecodeBounds = false
-                    while (maxOf(options.outWidth, options.outHeight) / options.inSampleSize > 2048) {
+                    while (maxOf(options.outWidth, options.outHeight) / options.inSampleSize > MAX_PHOTO_EDGE_PX) {
                         options.inSampleSize *= 2
                     }
                     resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, options) }
@@ -1203,39 +1210,47 @@ class FreeInkViewModel(application: Application) : AndroidViewModel(application)
         if (current.canSendCanvas && !current.preparingPhoto) sendArtwork(preview, current.board, AppScreen.IMAGE)
     }
 
-    fun sendCanvas(bitmap: Bitmap) {
+    fun sendCanvas(base: Bitmap) {
         val current = _state.value
-        if (!current.canSendCanvas || bitmap.width != current.board.visibleWidth ||
-            bitmap.height != current.board.visibleHeight
+        if (!current.canSendCanvas || editor.hasActiveGesture || editor.board != current.board ||
+            base.width != current.board.visibleWidth || base.height != current.board.visibleHeight
         ) return
         if (editor.page.paper.template == TextCardTemplate.PHOTO &&
             (current.preparingPhoto || current.previewBitmap == null)
         ) return
-        sendArtwork(bitmap, current.board, AppScreen.CREATE)
+        sendArtwork(base, current.board, AppScreen.CREATE, editor.page)
     }
 
     fun sendCard(bitmap: Bitmap) {
         sendBitmap(bitmap, _state.value.board, sourceTag = "card")
     }
 
-    private fun sendArtwork(bitmap: Bitmap, board: BoardType, source: AppScreen) {
+    private fun sendArtwork(
+        bitmap: Bitmap,
+        board: BoardType,
+        source: AppScreen,
+        document: CanvasDocument? = null,
+    ) {
         val current = _state.value
         if (!current.displayAvailable) return
-        val target = ble.state.value
-        val address = target.address
-        val connectedBoard = boardFromInfo(target)
-        if (target.phase != BlePhase.CONNECTED || address == null || address != current.ble.address || connectedBoard != board) {
+        val address = current.ble.address
+        if (address == null || !ble.state.value.matchesArtwork(address, board)) {
             showStatus("墨水屏已切换。请确认画布尺寸后重新发送。")
             return
         }
-        sendBitmap(bitmap, board, sourceTag = source.name, artworkTarget = address)
+        sendBitmap(bitmap, board, sourceTag = source.name, artworkTarget = address, document = document)
     }
+
+    private fun BleState.matchesArtwork(target: String, board: BoardType): Boolean =
+        phase == BlePhase.CONNECTED && address == target && boardFromInfo(this) == board &&
+            info?.format == FreeInkProtocol.FORMAT_BWR && !inBootloader
 
     private fun sendBitmap(
         source: Bitmap,
         board: BoardType = _state.value.board,
         sourceTag: String? = null,
         artworkTarget: String? = null,
+        document: CanvasDocument? = null,
     ) {
         val current = _state.value
         if (current.firmwareUpdate.active || current.clearing || current.uploadActive) return
@@ -1256,14 +1271,17 @@ class FreeInkViewModel(application: Application) : AndroidViewModel(application)
         }
         uploadJob = viewModelScope.launch(Dispatchers.Default) {
             try {
-                // Album adjustments are baked into its visible preview before drawing.
-                // The composed canvas, calendar and status cards need only panel orientation.
-                val result = BwrQuantizer.forPanel(source, board)
+                // Snapshot only the committed layers, off the UI thread, after the send guards.
+                val frame = document?.render(source)
+                val result = try {
+                    BwrQuantizer.forPanel(frame ?: source, board)
+                } finally {
+                    frame?.recycle()
+                }
                 withContext(Dispatchers.Main) {
                     if (artworkTarget != null) {
-                        val connected = ble.state.value
-                        check(connected.phase == BlePhase.CONNECTED && connected.address == artworkTarget) {
-                            "与目标墨水屏的连接已断开，请重新连接后发送。"
+                        check(ble.state.value.matchesArtwork(artworkTarget, board)) {
+                            "目标墨水屏已断开或显示参数已变更，请确认后重新发送。"
                         }
                     }
                     _state.update { it.copy(status = "开始传输") }

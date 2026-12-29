@@ -1,8 +1,9 @@
-package com.freeink.app.editor
+package com.freeink.app.ui
 
 import android.app.Activity
 import android.content.pm.ActivityInfo
 import android.graphics.Bitmap
+import android.graphics.Paint
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -12,14 +13,40 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.displayCutoutPadding
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.compose.material3.Button
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -43,8 +70,19 @@ import com.freeink.app.AppScreen
 import com.freeink.app.FreeInkViewModel
 import com.freeink.app.UiState
 import com.freeink.app.UploadStatus
+import com.freeink.app.ble.BlePhase
 import com.freeink.app.cards.TextCardTemplate
-import com.freeink.app.ui.NoteDialog
+import com.freeink.app.editor.BoardActions
+import com.freeink.app.editor.CanvasEditor
+import com.freeink.app.editor.LetteringDialog
+import com.freeink.app.editor.Presets
+import com.freeink.app.editor.Tool
+import com.freeink.app.editor.ToolRack
+import com.freeink.app.editor.drawDocument
+import com.freeink.app.editor.preview
+import com.freeink.app.editor.render
+
+private val LandscapeToolWidth = 310.dp
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -56,16 +94,14 @@ internal fun CreationScreen(
     onFullScreen: (Boolean) -> Unit,
 ) {
     val editor = viewModel.editor
-    val page = editor.page
-    val paper = page.paper
+    val boardType = editor.board
+    val paper = editor.paper
     val photoMode = paper.template == TextCardTemplate.PHOTO
     val measurer = rememberTextMeasurer()
-    val preview = remember(page.board, paper, state.previewBitmap, measurer) {
-        paper.preview(page.board, state.previewBitmap, measurer)
+    val preview = remember(boardType, paper, state.previewBitmap, measurer) {
+        paper.preview(boardType, state.previewBitmap, measurer)
     }
     val base = preview.bitmap
-    // The frame passed to BLE has no guides, handles or other editor chrome.
-    val frame = remember(page, base, editor.strokeRevision) { page.render(base) }
     var noteDialog by rememberSaveable { mutableStateOf(false) }
     var textAt by rememberSaveable { mutableStateOf<android.graphics.Point?>(null) }
     var previewOnly by rememberSaveable { mutableStateOf(false) }
@@ -109,12 +145,13 @@ internal fun CreationScreen(
     }
 
     val board: @Composable () -> Unit = {
-        Artboard(frame, base, editor, fullScreen && previewOnly, ready && !mismatch, addText) {
+        Artboard(base, editor, fullScreen && previewOnly, ready && !mismatch, addText) {
             previewOnly = false
         }
     }
     val actions: @Composable () -> Unit = {
-        BoardActions(state, editor, viewModel::selectBoard, fullScreen, toggleFull, showPreview)
+        val manual = state.ble.phase != BlePhase.CONNECTED && !state.connectionBusy
+        BoardActions(manual, editor, viewModel::selectBoard, fullScreen, toggleFull, showPreview)
     }
     val tools: @Composable () -> Unit = {
         ToolRack(editor, palette) { editor.selection?.let { addText(it.origin) } }
@@ -128,7 +165,7 @@ internal fun CreationScreen(
             if (maxWidth > maxHeight) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.Center) { board() }
-                    Column(Modifier.width(310.dp).verticalScroll(rememberScrollState())) {
+                    Column(Modifier.width(LandscapeToolWidth).verticalScroll(rememberScrollState())) {
                         actions()
                         tools()
                     }
@@ -153,7 +190,7 @@ internal fun CreationScreen(
                 windowInsets = WindowInsets(0, 0, 0, 0),
                 actions = {
                     Button(
-                        onClick = { viewModel.sendCanvas(frame) },
+                        onClick = { viewModel.sendCanvas(base) },
                         enabled = state.canSendCanvas && ready && warning == null,
                         modifier = Modifier.padding(end = 12.dp),
                         contentPadding = PaddingValues(horizontal = 16.dp),
@@ -178,7 +215,7 @@ internal fun CreationScreen(
     }
 
     if (noteDialog) {
-        NoteDialog(page, onDismiss = { noteDialog = false }) {
+        NoteDialog(editor.page, onDismiss = { noteDialog = false }) {
             editor.changePaper(it)
             noteDialog = false
         }
@@ -190,7 +227,6 @@ internal fun CreationScreen(
 
 @Composable
 private fun Artboard(
-    frame: Bitmap,
     base: Bitmap,
     editor: CanvasEditor,
     preview: Boolean,
@@ -198,9 +234,14 @@ private fun Artboard(
     onText: (IntOffset) -> Unit,
     leavePreview: () -> Unit,
 ) {
-    val width = frame.width
-    val height = frame.height
-    val image = frame.asImageBitmap()
+    val width = base.width
+    val height = base.height
+    val paint = remember { Paint() }
+    // Only the non-interactive preview needs a complete, pixel-exact frame.
+    val image = if (preview) {
+        val page = editor.page
+        remember(page, base) { page.render(base).asImageBitmap() }
+    } else null
     val gestures = when {
         preview -> Modifier.clickable(onClickLabel = "返回编辑", onClick = leavePreview)
         !editable -> Modifier
@@ -241,8 +282,13 @@ private fun Artboard(
             .semantics { contentDescription = "创作画布 ${width}×$height" }
             .then(gestures),
     ) {
-        drawImage(image, dstSize = IntSize(size.width.toInt(), size.height.toInt()), filterQuality = FilterQuality.None)
-        if (preview) return@Canvas
+        if (image != null) {
+            drawImage(image, dstSize = IntSize(size.width.toInt(), size.height.toInt()), filterQuality = FilterQuality.None)
+            return@Canvas
+        }
+        // Observe in-place pen writes in the draw phase, without recomposing the controls.
+        editor.strokeRevision
+        drawDocument(editor.page, base, paint)
         val sx = size.width / width
         val sy = size.height / height
         val grid = editor.grid
