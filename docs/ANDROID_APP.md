@@ -6,13 +6,13 @@ Android 客户端位于 `android/`，采用 Kotlin、Jetpack Compose Material 3 
 
 | 项目 | 当前值 |
 |---|---|
-| 源码版本 | v0.1.2（versionCode 16） |
-| 正式发布 APK | [v0.1.2](https://github.com/zxcirr/freeink/releases/tag/v0.1.2) |
+| 源码版本 | v0.1.3（versionCode 17） |
+| 正式发布 APK | [v0.1.3](https://github.com/zxcirr/freeink/releases/tag/v0.1.3) |
 | 应用包名 | `com.freeink.app` |
 | Android 版本 | minSdk 26 / targetSdk 35 |
 | 连接方式 | NFC 唤醒、BLE 自动扫描和手动选择 |
-| 图像功能 | 相册发图、实时三色预览、测试卡、清屏 |
-| 卡片功能 | 日历、文字便签、状态牌图片 |
+| 图像功能 | 相册发图、实时三色预览、画板、测试卡、清屏 |
+| 卡片功能 | 日历、富文本便签、状态牌图片 |
 | 图像传输 | 带响应 DATA 分块写入、CRC32 校验、DONE 通知 |
 | 固件更新 | 在线下载对应板型的镜像或选择本地 `*_app.bin`，支持逐块确认和高速 BLE OTA |
 | 应用更新 | 从 GitHub Release 或自建更新源下载 APK，由 Android 安装 |
@@ -43,10 +43,11 @@ cd android
 | `cards/CalendarCardRenderer.kt` | 日历卡片绘制 |
 | `cards/CalendarOnlineClient.kt` | 在线农历、黄历、节气和节假日 |
 | `cards/WeatherClient.kt` | 在线天气及中文天气映射 |
-| `cards/TextCardRenderer.kt` | 文字便签卡片 |
+| `cards/TextCardRenderer.kt` | 富文本便签排版和三色渲染 |
 | `cards/StatusCardRenderer.kt` | 内置状态牌卡片 |
 | `cards/StatusImageCatalog.kt` | 状态牌图片目录 |
 | `data/TagStore.kt` | 设备备注及偏好存储 |
+| `ui/CreativeScreen.kt` | 便签与画板入口 |
 | `ui/MoreScreen.kt` | 清空屏幕、状态牌、固件更新和 NFC 标签写入 |
 
 ## 3. NFC 唤醒与连接
